@@ -1,0 +1,11 @@
+{
+  "game": "U33J",
+  "rom_revision": "zh-2016-07-12",
+  "software": "boksol GBA local session library",
+  "seats": 2,
+  "session_frames": 2260,
+  "replay_frames": 12,
+  "reference_screen_match": true,
+  "checkpoint_bytes": 1271890,
+  "checkpoint_sha256": "ab659c2fd98eb758593c7f1fe75cca29e299db373a8bc9f13a0f0bdc785ff296"
+}

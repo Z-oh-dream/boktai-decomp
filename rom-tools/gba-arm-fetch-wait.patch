@@ -1,0 +1,29 @@
+diff --git a/profiles/armv4t_gba/interpreter.cpp b/profiles/armv4t_gba/interpreter.cpp
+--- a/profiles/armv4t_gba/interpreter.cpp
++++ b/profiles/armv4t_gba/interpreter.cpp
+@@ -509,4 +509,8 @@
+     }
+
++    // The instruction's fetch precedes any MMIO write that changes wait states.
++    const uint32_t fetch_wait = cycles_out
++        ? bus.code_wait(i.pc, i.thumb, !next_fetch_nonsequential(i.op))
++        : 0u;
+     bool wrote_pc = false;
+     bool exception_returned = false;
+@@ -1174,6 +1178,5 @@
+             // own fetch wait adds to the base 2S+1N.
+             if (cycles_out) {
+-                *cycles_out = instr_cycle_base(i.op) +
+-                              bus.code_wait(i.pc, i.thumb, true);
++                *cycles_out = instr_cycle_base(i.op) + fetch_wait;
+             }
+             return Result::Swi;
+@@ -1209,7 +1212,5 @@
+         // internal cycles non-sequential, and refill the pipeline with an
+         // N+S fetch pair in the destination region and instruction set.
+-        const uint32_t fetch_s = bus.code_wait(i.pc, i.thumb, true);
+-        const bool fetch_n = next_fetch_nonsequential(i.op);
+-        c += fetch_n ? bus.code_wait(i.pc, i.thumb, false) : fetch_s;
++        c += fetch_wait;
+         if (wrote_pc) {
+             const uint32_t dst = cpu.R[15];

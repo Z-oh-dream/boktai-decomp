@@ -1,0 +1,6 @@
+game	image	mode	entry	window_bytes	name
+U32J	cartridge	thumb	0x08237A00	0x150	serial_send_step
+U32J	cartridge	thumb	0x08238578	0x10	serial_start
+U32J	cartridge	thumb	0x08230F90	0x58	archive_lookup
+U32J	cartridge	thumb	0x08230FE8	0x38	resource_directory_lookup
+U32J	cartridge	thumb	0x08230F54	0x3C	name_index_lookup

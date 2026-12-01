@@ -1,0 +1,92 @@
+[
+  {
+    "transport": "WebRTC",
+    "seats": 2,
+    "results": [
+      {
+        "phase": 51,
+        "completed": 1,
+        "mask": 3,
+        "limit": 3600,
+        "rounds": 1,
+        "wins": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "phase": 51,
+        "completed": 1,
+        "mask": 3,
+        "limit": 3600,
+        "rounds": 1,
+        "wins": [
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "transport": "WebSocket",
+    "seats": 4,
+    "results": [
+      {
+        "phase": 51,
+        "completed": 1,
+        "mask": 15,
+        "limit": 3600,
+        "rounds": 1,
+        "wins": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "phase": 51,
+        "completed": 1,
+        "mask": 15,
+        "limit": 3600,
+        "rounds": 1,
+        "wins": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "phase": 51,
+        "completed": 1,
+        "mask": 15,
+        "limit": 3600,
+        "rounds": 1,
+        "wins": [
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "phase": 51,
+        "completed": 1,
+        "mask": 15,
+        "limit": 3600,
+        "rounds": 1,
+        "wins": [
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    ]
+  }
+]

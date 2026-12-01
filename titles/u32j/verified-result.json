@@ -1,0 +1,13 @@
+{
+  "frames": 3800,
+  "checkpoints": 381,
+  "final_score_per_seat": [
+    16,
+    16
+  ],
+  "end_sha256": {
+    "ending.state": "4ad05e1dced0513624f03fd117a65744cd6e4d849c8d71e2b5bc8d60e829dd53",
+    "seat-0.ppm": "f715624064aa7851c541ab896a99a922d74af1a0c376735e236c380ae31ba82a",
+    "seat-1.ppm": "74dcdd402ca0c72f29a8dea4cd955055c6389b718fcf8f9742e984f3cd541b35"
+  }
+}

@@ -1,0 +1,14 @@
+target/
+__pycache__/
+private-*/
+*.gba
+*.nds
+*.rom
+*.sav
+*.sgm
+*.ml1
+*.ml1.gz
+*.bin
+*.exe
+*.dll
+*.zip

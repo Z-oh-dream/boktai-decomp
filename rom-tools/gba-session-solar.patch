@@ -1,0 +1,48 @@
+diff --git a/src/gba/gba_solar.h b/src/gba/gba_solar.h
+--- a/src/gba/gba_solar.h
++++ b/src/gba/gba_solar.h
+@@ -37,6 +37,7 @@
+ #pragma once
+
+ #include <cstdint>
++#include <optional>
+
+ #include "gba_gpio.h"
+
+@@ -55,6 +56,16 @@
+     void configure(bool enable);
+
+     bool active() const { return active_; }
++
++    // Explicit session light source, independent of the process environment.
++    // Apply after cartridge setup and again when staging a snapshot restore.
++    void set_session_brightness(uint8_t brightness) {
++        session_brightness_ = brightness;
++        active_ = have_fixed_ = true;
++        fixed_ = brightness;
++        replay_brightness_ = -1;
++    }
++    std::optional<uint8_t> session_brightness() const { return session_brightness_; }
+
+     // Host light source. Null means "no sensor illuminated": the threshold
+     // stays at its darkest and the comparator never trips.
+@@ -105,6 +116,7 @@
+     bool    have_fixed_ = false;   // RECOMP_SOLAR_FIXED override
+     int     replay_brightness_ = -1; // diagnostic playback override
+     uint8_t fixed_      = 0;
++    std::optional<uint8_t> session_brightness_;
+ };
+
+ }  // namespace gba
+diff --git a/src/runtime/multiplayer_session.cpp b/src/runtime/multiplayer_session.cpp
+--- a/src/runtime/multiplayer_session.cpp
++++ b/src/runtime/multiplayer_session.cpp
+@@ -318,6 +318,8 @@
+             to.bus.set_bios(from.bus.bios());
+             to.bus.set_solar_enabled(from.bus.solar().active());
+             if (from.bus.rom_ptr()) to.bus.set_rom(from.bus.rom_ptr(),from.bus.rom_size());
++            if (const auto brightness = from.bus.solar().session_brightness())
++                to.bus.solar().set_session_brightness(*brightness);
+             to.execution = from.execution; // retain trusted program callbacks
+             to.immediate_override_is_observer = from.immediate_override_is_observer;
+             execution_state(a,to.execution);

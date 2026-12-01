@@ -1,0 +1,176 @@
+--- a/runner/CMakeLists.txt
++++ b/runner/CMakeLists.txt
+@@ -829,6 +829,7 @@
+     src/profile_report.cpp
+     src/scheduler.cpp
+     src/debug_server.cpp
++    src/boksol_pipe.cpp
+     src/frontend_config.cpp
+     src/relative_mouse_touch.cpp
+     "${NDS_RECOMP_UI_ROOT}/src/common/recomp_runtime_ui.c"
+--- a/runner/src/main.cpp
++++ b/runner/src/main.cpp
+@@ -46,6 +46,7 @@
+ #endif
+ #include "io.h"
+ #include "debug_server.h"
++#include "boksol_pipe.h"
+ #include "host_profile.h"
+ #include "guest_job_profile.h"
+ #include "diagnostics.h"
+@@ -355,6 +356,10 @@
+ }  // namespace
+
+ int main(int argc, char** argv) {
++    const bool boksol_pipe = argc > 1 && std::strcmp(argv[1], "--boksol-pipe") == 0;
++    std::unique_ptr<FILE, decltype(&std::fclose)> boksol_output(
++        boksol_pipe ? nds_boksol_open_output() : nullptr, &std::fclose);
++    if (boksol_pipe && !boksol_output) return 2;
+     // stderr is the runner's diagnostic stream and is read from files by
+     // harnesses and field-bundle collectors. Under Windows UCRT a redirected
+     // stderr becomes BLOCK buffered, so a force-killed process loses its tail
+@@ -500,7 +505,7 @@
+     NdsFrontendOptions frontend_options{};
+     uint16_t port = 19842;
+     int positional = 0;
+-    for (int i = 1; i < argc; ++i) {
++    for (int i = boksol_pipe ? 2 : 1; i < argc; ++i) {
+         std::string a = argv[i];
+         if (a == "--serve") {
+             serve = true;
+@@ -2505,6 +2510,11 @@
+     }
+ #endif
+
++    if (boksol_pipe && (serve || interactive)) {
++        std::fprintf(stderr, "boksol pipe cannot be combined with other frontends\n");
++        return 2;
++    }
++
+     if (interactive) {
+         // The per-access deep-trace payloads (bus ring, mem_r/mem_w events,
+         // per-insn register images) default OFF in play mode for real-time
+@@ -2535,6 +2545,17 @@
+         return rc != 0 ? rc : (save_ok && firmware_ok && guest_profile_ok) ? 0 : 1;
+     }
+
++    if (boksol_pipe) {
++        runtime_set_deep_trace(0);
++        const int rc = nds_boksol_pipe_run(boksol_output.get());
++        const bool save_ok = nds_io_flush_cartridge_save();
++        const bool firmware_ok = nds_io_flush_firmware_save();
++#if defined(NDS_HAVE_COMPUTE_RENDERER)
++        nds_compute_host_stop();
++#endif
++        return rc || !save_ok || !firmware_ok ? 1 : 0;
++    }
++
+     if (serve) {
+         // Optional: NDS_DEEP_TRACE=0 drops the per-access payloads (bus
+         // ring, mem_r/mem_w events, per-insn register images) in serve
+--- /dev/null
++++ b/runner/src/boksol_pipe.h
+@@ -0,0 +1,6 @@
++#pragma once
++
++#include <cstdio>
++
++FILE* nds_boksol_open_output();
++int nds_boksol_pipe_run(FILE* output);
+--- /dev/null
++++ b/runner/src/boksol_pipe.cpp
+@@ -0,0 +1,94 @@
++// boksol's supervised headless frontend uses inherited anonymous process pipes.
++#include "boksol_pipe.h"
++
++#include <array>
++#include <cstdint>
++
++#include "gpu2d.h"
++#include "io.h"
++#include "scheduler.h"
++#include "spu.h"
++
++#ifdef _WIN32
++#include <fcntl.h>
++#include <corecrt_io.h>
++#endif
++
++FILE* nds_boksol_open_output() {
++#ifdef _WIN32
++    if (_isatty(_fileno(stdin)) || _isatty(_fileno(stdout)) ||
++        _setmode(_fileno(stdin), _O_BINARY) == -1) return nullptr;
++    // Preserve the inherited stdout pipe for binary replies. All textual
++    // stdout and stderr then go to the parent's diagnostic stream.
++    const int fd = _dup(_fileno(stdout));
++    if (fd == -1) return nullptr;
++    if (_setmode(fd, _O_BINARY) == -1 || _dup2(_fileno(stderr), _fileno(stdout)) == -1) {
++        _close(fd);
++        return nullptr;
++    }
++    FILE* output = _fdopen(fd, "wb");
++    if (!output) _close(fd);
++    return output;
++#else
++    return nullptr;
++#endif
++}
++
++namespace {
++constexpr uint32_t kScreenPixels = 256 * 192;
++constexpr uint32_t kAudioFrames = 2048;
++constexpr uint32_t kAudioHz = 33513982 / 1024;
++
++template<typename T>
++bool write(FILE* output, const T* data, size_t count) {
++    return std::fwrite(data, sizeof(T), count, output) == count;
++}
++
++uint16_t get16(const uint8_t* p) {
++    return static_cast<uint16_t>(p[0] | (p[1] << 8));
++}
++}
++
++int nds_boksol_pipe_run(FILE* output) {
++    // Windows runner wire format. Integers, XRGB8888 pixels and stereo PCM
++    // are little endian. The parent requests video/audio on visible frames.
++    const uint8_t magic[] = {'B','K','S','D','S','0','1',0};
++    if (!write(output, magic, sizeof(magic)) || !write(output, &kAudioHz, 1) ||
++        std::fflush(output) != 0) return 1;
++    std::array<int16_t, 2 * kAudioFrames> samples{};
++    for (;;) {
++        uint8_t request[12]{};
++        const size_t read = std::fread(request, 1, sizeof(request), stdin);
++        if (read != sizeof(request)) return read == 0 && std::feof(stdin) ? 0 : 1;
++        const uint16_t frames = get16(request), keys = get16(request + 2);
++        const uint16_t x = get16(request + 4), y = get16(request + 6);
++        const uint16_t present = get16(request + 8);
++        const bool touch = x != 0xffff || y != 0xffff;
++        if (frames > 120 || keys > 0xfff || (touch && (x >= 256 || y >= 192)) ||
++            present > 1 || get16(request + 10) != 0 || (present && frames != 1)) return 1;
++        if (frames == 0) return 0;
++        nds_set_key_mask(0xfffu ^ keys);
++        nds_set_touch(touch ? x : 0, touch ? y : 0, touch);
++        const uint64_t start = nds_event_counts().vblank9;
++        uint32_t rounds = 0;
++        while (nds_event_counts().vblank9 - start < frames && rounds < 100000000u &&
++               !scheduler_cpu_terminal_halted(0) && !scheduler_cpu_terminal_halted(1)) {
++            scheduler_run_round();
++            ++rounds;
++        }
++        if (nds_event_counts().vblank9 - start != frames) return 1;
++
++        const uint32_t frames_read = nds_spu_read_output(samples.data(), kAudioFrames);
++        if (!present) {
++            while (nds_spu_read_output(samples.data(), kAudioFrames)) {}
++        }
++        const uint32_t reply[] = {frames, present ? 2 * kScreenPixels : 0u,
++                                  present ? frames_read : 0u};
++        if (!write(output, reply, std::size(reply))) return 1;
++        if (present &&
++            (!write(output, nds_gpu2d_framebuffer(0), kScreenPixels) ||
++             !write(output, nds_gpu2d_framebuffer(1), kScreenPixels) ||
++             !write(output, samples.data(), frames_read * 2))) return 1;
++        if (std::fflush(output) != 0) return 1;
++    }
++}

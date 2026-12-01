@@ -1,0 +1,43 @@
+--- a/tests/armv4t/interpreter_smoke.cpp
++++ b/tests/armv4t/interpreter_smoke.cpp
+@@ -413,6 +413,32 @@
+     }
+ }
+
++void test_waitstate_write_uses_previous_fetch_timing() {
++    struct WaitStateBus : FlatBus {
++        unsigned fetch_wait = 4;
++        WaitStateBus() : FlatBus(2, 0x04000204u) {}
++        void write16(uint32_t addr, uint16_t value) override {
++            FlatBus::write16(addr, value);
++            fetch_wait = 3;
++        }
++        uint32_t code_wait(uint32_t, bool, bool) const override {
++            return fetch_wait;
++        }
++    } bus;
++    auto cpu = make_cpu();
++    cpu.R[0] = 0x4014u;
++    cpu.R[1] = 0x04000204u;
++    cpu.R[15] = 0x08000000u;
++    cpu.thumb = cpu.cpsr.t = true;
++    uint32_t cycles = 0;
++    const auto store = armv4t::ThumbDecoder::decode(0x8008u, cpu.R[15]); // STRH r0, [r1]
++    armv4t::Interpreter::step(cpu, bus, store, &cycles);
++    check_eq_u32("waitstate_write", "store cycles", cycles, 6);
++    check_eq_u32("waitstate_write", "register", bus.read16(0x04000204u), 0x4014u);
++    armv4t::Interpreter::step(cpu, bus, armv4t::ThumbDecoder::decode(0x46C0u, cpu.R[15]), &cycles);
++    check_eq_u32("waitstate_write", "next fetch cycles", cycles, 4);
++}
++
+ void test_irq_exception_return_result() {
+     auto cpu = make_cpu();
+     FlatBus bus(64 * 1024);
+@@ -447,6 +473,7 @@
+     test_thumb_ldr_str();
+     test_thumb_bx_to_arm();
+     test_thumb_blt_loop_terminates();
++    test_waitstate_write_uses_previous_fetch_timing();
+     test_irq_exception_return_result();
+
+     if (failures) {

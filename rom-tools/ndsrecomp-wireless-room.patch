@@ -1,0 +1,331 @@
+diff --git a/runner/src/debug_server.cpp b/runner/src/debug_server.cpp
+index 9212424..168896c 100644
+--- a/runner/src/debug_server.cpp
++++ b/runner/src/debug_server.cpp
+@@ -1089,6 +1089,9 @@ std::string handle(const std::string& line) {
+             }
+             out += "]";
+         };
++        out += ",\"room_reply_completions\":" + std::to_string(mp.room_reply_completions);
++        out += ",\"matching_command_old_timestamp\":" +
++            std::to_string(mp.matching_command_old_timestamp);
+         append_hist("reply_latency_ms", mp.reply_latency_ms);
+         append_hist("turnaround_ms", mp.turnaround_ms);
+         out += "}";
+diff --git a/runner/src/frontend.h b/runner/src/frontend.h
+index 8b364a2..f960643 100644
+--- a/runner/src/frontend.h
++++ b/runner/src/frontend.h
+@@ -138,6 +138,7 @@ struct NdsNetworkOptions {
+ struct NdsLocalWirelessOptions {
+     bool enabled = false;
+     uint16_t base_port = 26710;
++    uint16_t instance_count = 0; // Zero keeps discovery across all local slots.
+ };
+
+ struct NdsMphPrimeControlBindings {
+diff --git a/runner/src/frontend_config.cpp b/runner/src/frontend_config.cpp
+index 1762e25..ba1f872 100644
+--- a/runner/src/frontend_config.cpp
++++ b/runner/src/frontend_config.cpp
+@@ -989,6 +989,14 @@ bool nds_load_frontend_config(const std::string& path,
+         if (const auto value = (*local)["enabled"].value<bool>()) {
+             options->local_wireless.enabled = *value;
+         }
++        if (const auto count = (*local)["instance_count"]; count) {
++            const auto value = count.value<int64_t>();
++            if (!value || (*value != 0 && (*value < 2 || *value > 16))) {
++                if (error) *error = "local_wireless.instance_count must be 0 or 2..16";
++                return false;
++            }
++            options->local_wireless.instance_count = static_cast<uint16_t>(*value);
++        }
+         if (const auto value = (*local)["base_port"].value<int64_t>()) {
+             if (!nds_parse_local_wireless_base_port(
+                     std::to_string(*value),
+diff --git a/runner/src/main.cpp b/runner/src/main.cpp
+--- a/runner/src/main.cpp
++++ b/runner/src/main.cpp
+@@ -1365,6 +1365,14 @@ int main(int argc, char** argv) {
+         frontend_options.instance_index;
+     resolved_network.local_wireless_base_port =
+         frontend_options.local_wireless.base_port;
++    resolved_network.local_wireless_instance_count =
++        frontend_options.local_wireless.instance_count;
++    if (resolved_network.local_wireless_enabled &&
++        resolved_network.local_wireless_instance_count &&
++        resolved_network.local_wireless_instance >= resolved_network.local_wireless_instance_count) {
++        std::fprintf(stderr, "local wireless instance is outside the configured room\n");
++        return 2;
++    }
+
+     // Resolve the user-facing backend name to the bridge enum. Replay is
+     // always available; pcap is available only in builds that opt into the
+diff --git a/runner/src/wifi_net.cpp b/runner/src/wifi_net.cpp
+index 206aff3..e9b3ce9 100644
+--- a/runner/src/wifi_net.cpp
++++ b/runner/src/wifi_net.cpp
+@@ -22,6 +22,7 @@
+ #include "network_savestate_guard.h"
+ #include "savestate.h"
+
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+@@ -715,6 +716,7 @@ struct LocalMpFrame {
+     uint32_t sender = 0;
+     uint32_t type = 0;
+     uint64_t timestamp = 0;
++    uint32_t command = 0;
+     std::vector<uint8_t> payload;
+ };
+
+@@ -744,8 +746,11 @@ private:
+
+ class LocalMpTransport {
+ public:
+-    void Configure(bool enabled, uint32_t instance, uint16_t base_port) {
+-        enabled_ = enabled && instance < kMaxInstances;
++    void Configure(bool enabled, uint32_t instance, uint16_t base_port,
++                   uint16_t instance_count) {
++        instance_count_ = instance_count;
++        const uint32_t limit = instance_count_ ? instance_count_ : kMaxInstances;
++        enabled_ = enabled && limit <= kMaxInstances && instance < limit;
+         instance_ = instance;
+         base_port_ = base_port;
+     }
+@@ -806,6 +811,7 @@ public:
+         packet_queue_.Clear();
+         reply_queue_.Clear();
+         last_host_id_ = -1;
++        received_command_ = 0;
+ #ifdef _WIN32
+         CloseSocket();
+ #endif
+@@ -820,6 +826,11 @@ public:
+     }
+
+     int SendCmd(uint8_t* data, int len, uint64_t timestamp) {
++        if (instance_count_) {
++            // Match LocalMP's reply FIFO boundary when a new command is sent.
++            DrainSocket();
++            reply_queue_.Clear();
++        }
+         return SendGeneric(1, data, len, timestamp);
+     }
+
+@@ -839,6 +850,9 @@ public:
+
+     uint16_t RecvReplies(uint8_t* data, uint64_t timestamp, uint16_t aidmask) {
+         uint16_t received = 0;
++        uint32_t responders = 0;
++        const uint32_t peers = instance_count_
++            ? ((1u << instance_count_) - 1u) & ~(1u << instance_) : 0;
+         const auto start = std::chrono::steady_clock::now();
+         const auto deadline = start + std::chrono::milliseconds(25);
+         stats_recv_replies_calls_.fetch_add(1, std::memory_order_relaxed);
+@@ -861,20 +875,32 @@ public:
+                 }
+                 continue;
+             }
+-            if (frame.timestamp + 32u < timestamp) {
++            const bool older_than_window =
++                timestamp > frame.timestamp && timestamp - frame.timestamp > 32u;
++            if (instance_count_ ? frame.command != sent_command_ : older_than_window) {
+                 stats_stale_reply_drops_.fetch_add(1,
+                                                    std::memory_order_relaxed);
+                 continue;
+             }
++            if (older_than_window)
++                stats_matching_command_old_timestamp_.fetch_add(1, std::memory_order_relaxed);
+             const uint16_t aid = static_cast<uint16_t>(frame.type >> 16u);
+-            if (aid == 0 || aid > 15) continue;
+-            if ((aidmask & (1u << aid)) == 0) continue;
+-            if (!frame.payload.empty()) {
+-                std::memcpy(&data[(aid - 1u) * 1024u],
+-                            frame.payload.data(), frame.payload.size());
++            if (aid >= 1 && aid <= 15 && (aidmask & (1u << aid)) &&
++                !frame.payload.empty()) {
++                constexpr size_t reply_slot_size = 1024;
++                std::memcpy(&data[(aid - 1u) * reply_slot_size], frame.payload.data(),
++                            std::min<size_t>(reply_slot_size, frame.payload.size()));
++                received |= static_cast<uint16_t>(1u << aid);
++                if ((received & aidmask) == aidmask) break;
++            }
++            // An unselected or unready peer can send an empty reply with AID 0.
++            // It answered this command without providing guest-visible data.
++            if (!frame.payload.empty() && (aid == 0 || aid > 15)) continue;
++            responders |= 1u << frame.sender;
++            if (peers && (responders & peers) == peers) {
++                stats_room_reply_completions_.fetch_add(1, std::memory_order_relaxed);
++                break;
+             }
+-            received |= static_cast<uint16_t>(1u << aid);
+-            if ((received & aidmask) == aidmask) break;
+         }
+         stats_recv_replies_wait_us_.fetch_add(
+             static_cast<uint64_t>(
+@@ -904,6 +930,10 @@ public:
+             stats_recv_host_wait_us_.load(std::memory_order_relaxed);
+         out->stale_reply_drops =
+             stats_stale_reply_drops_.load(std::memory_order_relaxed);
++        out->room_reply_completions =
++            stats_room_reply_completions_.load(std::memory_order_relaxed);
++        out->matching_command_old_timestamp =
++            stats_matching_command_old_timestamp_.load(std::memory_order_relaxed);
+         for (int i = 0; i < 7; ++i) {
+             out->reply_latency_ms[i] =
+                 stats_reply_latency_[i].load(std::memory_order_relaxed);
+@@ -914,8 +944,10 @@ public:
+
+ private:
+     static constexpr uint32_t kMagic = 0x4946494Eu;
++    static constexpr uint32_t kRoomMagic = 0x3246494Eu;
+     static constexpr uint32_t kMaxInstances = 16;
+     static constexpr uint32_t kHeaderBytes = 24;
++    static constexpr uint32_t kRoomHeaderBytes = kHeaderBytes + 4;
+     static constexpr size_t kMaxFrameBytes = 0x948;
+     static constexpr size_t kQueueCapacity = 1024;
+
+@@ -940,7 +972,10 @@ private:
+                 return 0;
+             }
+             if (timestamp) *timestamp = frame.timestamp;
+-            if (frame.type == 1u) last_host_id_ = static_cast<int>(frame.sender);
++            if (frame.type == 1u) {
++                last_host_id_ = static_cast<int>(frame.sender);
++                received_command_ = frame.command;
++            }
+             if (!frame.payload.empty())
+                 std::memcpy(data, frame.payload.data(), frame.payload.size());
+             if (block) RecordHostWait(start);
+@@ -1012,18 +1047,33 @@ private:
+         }
+
+         std::vector<uint8_t> datagram;
+-        datagram.reserve(kHeaderBytes + static_cast<size_t>(len));
+-        WriteLe32(&datagram, kMagic);
++        datagram.reserve((instance_count_ ? kRoomHeaderBytes : kHeaderBytes) +
++                         static_cast<size_t>(len));
++        WriteLe32(&datagram, instance_count_ ? kRoomMagic : kMagic);
+         WriteLe32(&datagram, instance_);
+         WriteLe32(&datagram, type);
+         WriteLe32(&datagram, static_cast<uint32_t>(len));
+         WriteLe64(&datagram, timestamp);
++        if (instance_count_) {
++            uint32_t command = 0;
++            if (low_type == 1u) {
++                if (++sent_command_ == 0) ++sent_command_;
++                command = sent_command_;
++            } else if (low_type == 2u) {
++                if (!received_command_) return 0;
++                command = received_command_;
++            }
++            WriteLe32(&datagram, command);
++        }
+         if (len > 0)
+             datagram.insert(datagram.end(), data, data + len);
+
+         int sent = 0;
+-        for (uint32_t i = 0; i < kMaxInstances; ++i) {
++        const uint32_t limit = instance_count_ ? instance_count_ : kMaxInstances;
++        for (uint32_t i = 0; i < limit; ++i) {
+             if (i == instance_) continue;
++            if (instance_count_ && low_type == 2u &&
++                static_cast<int>(i) != last_host_id_) continue;
+             sockaddr_in target{};
+             target.sin_family = AF_INET;
+             target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+@@ -1057,7 +1107,7 @@ private:
+ #ifdef _WIN32
+         if (!enabled_ || socket_ == INVALID_SOCKET) return;
+         for (;;) {
+-            uint8_t datagram[kHeaderBytes + kMaxFrameBytes];
++            uint8_t datagram[kRoomHeaderBytes + kMaxFrameBytes];
+             sockaddr_in from{};
+             int from_len = sizeof(from);
+             const int got = ::recvfrom(
+@@ -1071,8 +1121,10 @@ private:
+                 }
+                 return;
+             }
+-            if (got < static_cast<int>(kHeaderBytes)) continue;
+-            if (ReadLe32(datagram) != kMagic) continue;
++            const uint32_t header_bytes = instance_count_ ? kRoomHeaderBytes : kHeaderBytes;
++            const uint32_t magic = instance_count_ ? kRoomMagic : kMagic;
++            if (got < static_cast<int>(header_bytes) || ReadLe32(datagram) != magic)
++                continue;
+
+             LocalMpFrame frame;
+             frame.sender = ReadLe32(datagram + 4u);
+@@ -1080,11 +1132,12 @@ private:
+             const uint32_t len = ReadLe32(datagram + 12u);
+             frame.timestamp = ReadLe64(datagram + 16u);
+             if (frame.sender == instance_) continue;
+-            if (frame.sender >= kMaxInstances) continue;
++            const uint32_t limit = instance_count_ ? instance_count_ : kMaxInstances;
++            if (frame.sender >= limit) continue;
+             if (len > kMaxFrameBytes) continue;
+-            if (kHeaderBytes + len != static_cast<uint32_t>(got)) continue;
+-            frame.payload.assign(datagram + kHeaderBytes,
+-                                 datagram + kHeaderBytes + len);
++            if (header_bytes + len != static_cast<uint32_t>(got)) continue;
++            if (instance_count_) frame.command = ReadLe32(datagram + kHeaderBytes);
++            frame.payload.assign(datagram + header_bytes, datagram + header_bytes + len);
+
+             // Receiving a validated datagram is the first authoritative
+             // evidence that another local instance exists. UDP sendto()
+@@ -1120,9 +1173,12 @@ private:
+     bool enabled_ = false;
+     uint32_t instance_ = 0;
+     uint16_t base_port_ = 26710;
++    uint16_t instance_count_ = 0;
+     LocalMpFrameQueue packet_queue_{kQueueCapacity};
+     LocalMpFrameQueue reply_queue_{kQueueCapacity};
+     int last_host_id_ = -1;
++    uint32_t sent_command_ = 0;
++    uint32_t received_command_ = 0;
+     uint32_t send_error_log_counter_ = 0;
+     // Always-on wait/traffic counters (see NdsLocalMpStats in wifi_net.h).
+     // Relaxed atomics: written on the emulation thread, snapshotted from
+@@ -1136,6 +1192,8 @@ private:
+     std::atomic<uint64_t> stats_recv_host_timeouts_{0};
+     std::atomic<uint64_t> stats_recv_host_wait_us_{0};
+     std::atomic<uint64_t> stats_stale_reply_drops_{0};
++    std::atomic<uint64_t> stats_room_reply_completions_{0};
++    std::atomic<uint64_t> stats_matching_command_old_timestamp_{0};
+     std::atomic<uint64_t> stats_reply_latency_[7] = {};
+     std::atomic<uint64_t> stats_turnaround_[7] = {};
+     std::chrono::steady_clock::time_point last_cmd_send_wall_{};
+@@ -1806,7 +1864,8 @@ melonDS::Wifi* nds_wifi3d_attach() {
+     g_bridge->local_mp.Configure(
+         g_network_config.local_wireless_enabled,
+         g_network_config.local_wireless_instance,
+-        g_network_config.local_wireless_base_port);
++        g_network_config.local_wireless_base_port,
++        g_network_config.local_wireless_instance_count);
+     g_bridge->local_wfc_peer.Configure(
+         g_network_config.slirp_virtual_network_instance);
+     if (g_network_config.local_wireless_enabled) {
+diff --git a/runner/src/wifi_net.h b/runner/src/wifi_net.h
+index 088d809..69078ec 100644
+--- a/runner/src/wifi_net.h
++++ b/runner/src/wifi_net.h
+@@ -133,6 +133,7 @@ struct NdsWifiNetworkConfig {
+     bool local_wireless_enabled = false;
+     uint32_t local_wireless_instance = 0;
+     uint16_t local_wireless_base_port = 26710;
++    uint16_t local_wireless_instance_count = 0;
+ };
+
+ // Wiimmfi M8: query surface for a --network-backend replay run's outcome.
+@@ -201,6 +202,8 @@ struct NdsLocalMpStats {
+     uint64_t recv_host_calls = 0;       // client: blocking MP_RecvHostPacket
+     uint64_t recv_host_timeouts = 0;    // client: hit the 25 ms deadline
+     uint64_t recv_host_wait_us = 0;     // client: total wall-clock inside calls
++    uint64_t matching_command_old_timestamp = 0;
++    uint64_t room_reply_completions = 0; // host: all configured peers answered
+     uint64_t stale_reply_drops = 0;  // replies older than the freshness window
+     // Wall-clock latency histograms, bucket edges 1/2/4/8/16/32 ms (last
+     // bucket = >=32 ms). reply_latency: host side, MP-cmd datagram sent ->

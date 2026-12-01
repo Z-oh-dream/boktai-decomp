@@ -1,0 +1,285 @@
+diff --git a/src/armv4t/runtime_arm.cpp b/src/armv4t/runtime_arm.cpp
+index 89d3bb2..d1764af 100644
+--- a/src/armv4t/runtime_arm.cpp
++++ b/src/armv4t/runtime_arm.cpp
+@@ -1028,8 +1028,12 @@ const DispatchEntry* dispatch_resolve(uint32_t target_pc) {
+     // so the generated call/return ABI remains balanced.
+     if (g_runtime_force_interp_hook &&
+         g_runtime_force_interp_hook(pc, thumb ? 1 : 0)) {
+-        if (g_resumable_context)
+-            throw std::logic_error("multiplayer requires native dispatch coverage");
++        if (g_resumable_context) {
++            if (!g_resumable_context->session_interp_step)
++                throw std::logic_error("multiplayer requires native dispatch coverage");
++            g_resumable_context->session_interp_step(pc);
++            return nullptr;
++        }
+         runtime_bridge_interpret(pc, thumb, 0u, 0u);
+         return nullptr;
+     }
+@@ -1084,6 +1088,10 @@ const DispatchEntry* dispatch_resolve(uint32_t target_pc) {
+     // off this is a single bool check and returns 0.
+     if (overlay_try_dispatch(pc, thumb ? 1 : 0)) return nullptr;
+     if (g_resumable_context) {
++        if (g_resumable_context->session_interp_step) {
++            g_resumable_context->session_interp_step(pc);
++            return nullptr;
++        }
+         char message[96];
+         std::snprintf(message,sizeof(message),"multiplayer native dispatch entry is missing: %08x (%s)",
+             pc,thumb ? "Thumb" : "ARM");
+@@ -1485,6 +1493,22 @@ extern "C" uint32_t runtime_exception_return_refill(uint32_t target_pc) {
+                                  (psr & CPSR_T_BIT) ? 1u : 0u);
+ }
+
++namespace {
++void finish_resumable_irq() {
++    auto& stack = g_resumable_context->interrupts;
++    if (stack.empty()) throw std::logic_error("IRQ return without continuation");
++    const auto frame = stack.back();
++    stack.pop_back();
++    for (unsigned i = 0; i < 4; ++i) g_cpu.R[i] = frame.preserved[i];
++    g_cpu.R[12] = frame.preserved[4];
++    g_call_return_depth = frame.return_depth;
++    clamp_call_return_hostless();
++    g_call_return_floor = frame.return_floor;
++    g_irq_iret_depth = frame.iret_depth;
++    --g_irq_nest_depth;
++}
++} // namespace
++
+ extern "C" void runtime_exception_return(uint32_t new_pc) {
+     uint32_t old_cpsr = g_cpu.cpsr;
+     uint32_t old_mode = old_cpsr & 0x1Fu;
+@@ -1527,17 +1551,7 @@ extern "C" void runtime_exception_return(uint32_t new_pc) {
+     if (old_mode == 0x12u) {
+         g_irq_iret_depth = g_irq_nest_depth;
+         if (g_resumable_context) {
+-            auto& stack = g_resumable_context->interrupts;
+-            if (stack.empty()) throw std::logic_error("IRQ return without continuation");
+-            const auto frame = stack.back();
+-            stack.pop_back();
+-            for (unsigned i = 0; i < 4; ++i) g_cpu.R[i] = frame.preserved[i];
+-            g_cpu.R[12] = frame.preserved[4];
+-            g_call_return_depth = frame.return_depth;
+-            clamp_call_return_hostless();
+-            g_call_return_floor = frame.return_floor;
+-            g_irq_iret_depth = frame.iret_depth;
+-            --g_irq_nest_depth;
++            finish_resumable_irq();
+             // Generated exception-return instructions tail-return immediately.
+             // Keep the restored mainline PC while their native callers unwind.
+             gbarecomp::runtime_suspend_dispatch();
+@@ -1550,7 +1564,10 @@ extern "C" void runtime_note_interpreted_exception_return(uint32_t old_mode) {
+     // The reference interpreter performs the SPSR restore internally instead
+     // of calling runtime_exception_return(). Preserve the runtime IRQ driver's
+     // completion signal when an interpreted instruction returns from IRQ mode.
+-    if (old_mode == 0x12u) g_irq_iret_depth = g_irq_nest_depth;
++    if (old_mode == 0x12u) {
++        g_irq_iret_depth = g_irq_nest_depth;
++        if (g_resumable_context) finish_resumable_irq();
++    }
+     // Same validation for a bridged SWI epilogue (runtime_bridge_interpret
+     // calls this right after the interpreter's internal exception return,
+     // with g_cpu synced): a return FROM Supervisor mode must land at the
+diff --git a/src/armv4t/runtime_context.h b/src/armv4t/runtime_context.h
+index efad0be..ae5a027 100644
+--- a/src/armv4t/runtime_context.h
++++ b/src/armv4t/runtime_context.h
+@@ -45,6 +45,7 @@ struct RuntimeArmContext {
+     // inspect mutable memory, including calls nested inside generated code.
+     void (*ram_dispatch_boundary)(std::uint32_t) = nullptr;
+     RuntimeForceInterpHook force_interp = nullptr;
++    void (*session_interp_step)(std::uint32_t) = nullptr;
+     void (*entry_hook)(std::uint32_t) = nullptr;
+     int (*bios_hook)(std::uint32_t) = nullptr;
+     int (*bios_dispatch_hook)(std::uint32_t, int) = nullptr;
+diff --git a/src/gba/gba_simulation_state.cpp b/src/gba/gba_simulation_state.cpp
+index 5dbc9f5..aad892e 100644
+--- a/src/gba/gba_simulation_state.cpp
++++ b/src/gba/gba_simulation_state.cpp
+@@ -69,9 +69,20 @@ class SimulationStateCodec {
+             static_cast<unsigned>(s.phase_) > 3)
+             throw std::invalid_argument("invalid emulated RTC state");
+     }
++    template<class A, class C> static void solar(A& a, C& s) {
++        if (!s.active_) return;
++        if (!s.have_fixed_ || s.replay_brightness_ >= 0)
++            throw std::invalid_argument("session solar sensor requires a fixed light source");
++        // Keep the no-sensor device archive identical to existing snapshots.
++        a.identity(std::uint32_t{0x524c4f53}); // SOLR
++        a.identity(s.fixed_);
++        a(s.counter_,s.threshold_,s.prev_clock_low_,s.selected_);
++        if (s.counter_ > s.kCounterMask)
++            throw std::invalid_argument("invalid solar sensor counter");
++    }
+ public:
+     template<class A, class B, class P> static void visit(A& a, B& b, P& p) {
+-        if (b.gyro_.active() || b.solar_.active() || b.matrix_.active())
++        if (b.gyro_.active() || b.matrix_.active())
+             throw std::invalid_argument("cartridge peripheral is not qualified for multiplayer");
+         if (p.view_expanded()) throw std::invalid_argument("expanded view is not qualified for multiplayer");
+         a.blob(b.ewram_,b.ewram_.size()); a.blob(b.iwram_,b.iwram_.size());
+@@ -87,7 +98,7 @@ public:
+         a(i.halted_,i.host_keyinput_,i.synth_keyinput_,i.timer_reload_,i.timer_counter_,
+           i.timer_control_,i.timer_accum_,i.dma_next_source_,i.dma_next_dest_,
+           i.sio_transfer_active_,i.sio_cycles_remaining_,i.dma_steal_cycles_);
+-        audio(a,b.audio_); save(a,b.save_); rtc(a,b.rtc_);
++        audio(a,b.audio_); save(a,b.save_); rtc(a,b.rtc_); solar(a,b.solar_);
+         auto& g = b.gpio_;
+         a(g.data_,g.driven_,g.direction_,g.read_enable_);
+         if ((g.data_ | g.driven_ | g.direction_) > 15) throw std::invalid_argument("invalid GPIO state");
+diff --git a/src/gba/gba_solar.h b/src/gba/gba_solar.h
+index b95c9d0..17fee4f 100644
+--- a/src/gba/gba_solar.h
++++ b/src/gba/gba_solar.h
+@@ -43,6 +43,7 @@
+ namespace gba {
+
+ class GbaSolarSensor final : public GpioDevice {
++    friend class SimulationStateCodec;
+ public:
+     // Returns ordinary brightness: 0 = pitch dark, 255 = full sun.
+     using LightProvider = uint8_t (*)();
+diff --git a/src/runtime/multiplayer_session.cpp b/src/runtime/multiplayer_session.cpp
+index e712291..1c69db7 100644
+--- a/src/runtime/multiplayer_session.cpp
++++ b/src/runtime/multiplayer_session.cpp
+@@ -316,6 +316,7 @@ bool GbaMultiplayerSession::load_state(std::span<const std::uint8_t> bytes, std:
+             auto& to = *staged->machines_[i];
+             const auto& from = *machines_[i];
+             to.bus.set_bios(from.bus.bios());
++            to.bus.set_solar_enabled(from.bus.solar().active());
+             if (from.bus.rom_ptr()) to.bus.set_rom(from.bus.rom_ptr(),from.bus.rom_size());
+             to.execution = from.execution; // retain trusted program callbacks
+             to.immediate_override_is_observer = from.immediate_override_is_observer;
+diff --git a/src/runtime/runtime_arm_default_aborts.cpp b/src/runtime/runtime_arm_default_aborts.cpp
+--- a/src/runtime/runtime_arm_default_aborts.cpp
++++ b/src/runtime/runtime_arm_default_aborts.cpp
+@@ -1203,6 +1212,11 @@ extern "C" void runtime_force_interp_step(void) {
+         gbarecomp::store_interp_into_arm_cpu(cpu, g_cpu);
+         if (r == armv4t::Interpreter::Result::ExceptionReturn) {
+             runtime_note_interpreted_exception_return(old_mode);
++        } else if (r == armv4t::Interpreter::Result::Branched && gbarecomp::runtime_has_resumable_context()) {
++            const bool call = insn.op == armv4t::IrOp::BL || insn.op == armv4t::IrOp::BL_suffix ||
++                              insn.op == armv4t::IrOp::BLX_reg;
++            if (call) runtime_call_push_return(g_cpu.R[14]);
++            else runtime_call_should_return(g_cpu.R[15]);
+         }
+         g_tick_ctx = "finterp"; runtime_tick(cyc); g_tick_ctx = "gen";
+     }
+diff --git a/tests/link/session_test.cpp b/tests/link/session_test.cpp
+index ec8d92c..4bf9c6c 100644
+--- a/tests/link/session_test.cpp
++++ b/tests/link/session_test.cpp
+@@ -25,6 +25,46 @@ void checkpoint_parts(const gbarecomp::GbaMultiplayerSession& session) {
+         CHECK(rejected);
+     }
+ }
++// Run with RECOMP_SOLAR_FIXED=253 (threshold 2) and BOKSOL_TEST_SOLAR=1.
++void solar_checkpoint() {
++    using namespace gbarecomp;
++    std::array<std::uint8_t,192> rom{};
++    const std::string digest(40,'0');
++    GbaMultiplayerSession session({{{0,"test",digest},{1,"test",digest}},
++                                  {{GbaLinkMedium::Cable,{0,1}}}, {0,1}});
++    for (unsigned id = 0; id < 2; ++id) {
++        auto& bus = session.machine(id).bus;
++        bus.set_solar_enabled(true);
++        bus.set_rom(rom.data(),rom.size());
++        CHECK(bus.solar().diagnostic_brightness() == 253);
++        bus.gpio().write(gba::GpioPort::kDirection, 7);
++        bus.gpio().write(gba::GpioPort::kControl, 1);
++        bus.gpio().write(gba::GpioPort::kData, 2);
++        bus.gpio().write(gba::GpioPort::kData, 1); // first rising edge
++        CHECK(bus.solar().counter() == 1);
++        CHECK((bus.gpio().read(gba::GpioPort::kData) & 8) == 0);
++    }
++    const auto checkpoint = session.save_state();
++    const auto finish_sample = [&](unsigned id) {
++        auto& bus = session.machine(id).bus;
++        bus.gpio().write(gba::GpioPort::kData, 1); // keep high
++        CHECK(bus.solar().counter() == 1);
++        bus.gpio().write(gba::GpioPort::kData, 0);
++        bus.gpio().write(gba::GpioPort::kData, 1);
++        CHECK(bus.solar().counter() == 2);
++        CHECK((bus.gpio().read(gba::GpioPort::kData) & 8) == 8);
++        bus.gpio().write(gba::GpioPort::kData, 4);
++        CHECK(bus.solar().gpio_drive(3) == -1); // RTC owns the bus
++    };
++    finish_sample(0);
++    const auto expected = session.save_state();
++    std::string error;
++    CHECK(session.load_state(checkpoint, &error));
++    CHECK(session.save_state() == checkpoint);
++    finish_sample(0);
++    CHECK(session.save_state() == expected);
++    CHECK(session.machine(1).bus.solar().counter() == 1);
++}
+ void bounded_sections() {
+     using gba::SimulationArchive;
+     const std::uint16_t marker=0x7351;
+@@ -592,6 +632,11 @@ void exception_continuations(bool return_yield) {
+ }
+ }
+ int main() {
++    if (std::getenv("BOKSOL_TEST_SOLAR")) {
++        solar_checkpoint();
++        std::puts("Boksol solar checkpoint test passed");
++        return 0;
++    }
+     bounded_sections();
+     slice_classification_cache();
+     return_yield_continuation();
+diff --git a/tools/link_session/main.cpp b/tools/link_session/main.cpp
+index 27e82c8..42cc461 100644
+--- a/tools/link_session/main.cpp
++++ b/tools/link_session/main.cpp
+@@ -1,6 +1,7 @@
+ // Headless two- to four-cartridge qualification. Images and saves are read-only inputs;
+ // all speculative save writes remain inside the snapshotted guest hardware.
+ #include "multiplayer_session.h"
++#include "runtime_bus_bridge.h"
+ #include "gba_bios.h"
+ #include "sha1.h"
+ #include "self_heal.h"
+@@ -73,7 +74,10 @@ int main(int argc, char** argv) {
+             throw std::runtime_error("ROM does not match the generated program's SHA-1");
+         gba::GbaBios bios;
+         std::string error;
+-        if (!bios.load_from_file(argv[2],gba::GbaBios::kExpectedSha1,&error))
++        const auto* bios_sha1 = std::getenv("BOKSOL_GBA_LINK_BIOS_SHA1");
++        if (bios_sha1 && std::string_view(bios_sha1).size() != 40)
++            throw std::runtime_error("expected a 40-digit BIOS SHA-1");
++        if (!bios.load_from_file(argv[2], bios_sha1 ? bios_sha1 : gba::GbaBios::kExpectedSha1, &error))
+             throw std::runtime_error(error);
+         using namespace gbarecomp;
+         GbaSessionConfig config;
+@@ -93,10 +97,27 @@ int main(int argc, char** argv) {
+         if (const auto* slices = std::getenv("GBA_LINK_PROBE_SLICES"))
+             session->set_native_slices(std::string_view(slices)=="1");
+         if (std::getenv("GBA_LINK_PROBE_EXCEPTION_YIELDS")) session->set_return_yields(false);
++        const auto code = rom.size() >= 0xb0
++            ? std::string_view(reinterpret_cast<const char*>(rom.data() + 0xac), 4)
++            : std::string_view{};
++        const bool boktai = code == "U32J" || code == "U33J";
+         for (unsigned port=0; port<players; ++port) {
+             auto& m = session->machine(port);
+             m.bus.set_bios(&bios);
++            m.bus.set_solar_enabled(boktai);
+             m.bus.set_rom(rom.data(),rom.size());
++            if (boktai) {
++                m.bus.rtc().set_emulated_clock(1795996800);
++                m.execution.session_interp_step = [](std::uint32_t pc) {
++                    // Let the scheduler settle the preceding native instruction
++                    // before interpreting this one.
++                    runtime_session_ram_dispatch_boundary(pc);
++                    g_cpu.R[15] = pc;
++                    runtime_force_interp_step();
++                };
++                if (const auto* mode = std::getenv("GBARECOMP_FORCE_INTERP"); mode && std::string_view(mode) == "1")
++                    m.execution.force_interp = [](std::uint32_t, int) { return 1; };
++            }
+ #ifdef GBA_LINK_PROBE_SETUP
+             gba_link_probe_setup(m);
+ #endif

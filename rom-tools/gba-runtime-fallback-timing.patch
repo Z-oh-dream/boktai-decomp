@@ -1,0 +1,60 @@
+diff --git a/src/runtime/runtime_arm_default_aborts.cpp b/src/runtime/runtime_arm_default_aborts.cpp
+--- a/src/runtime/runtime_arm_default_aborts.cpp
++++ b/src/runtime/runtime_arm_default_aborts.cpp
+@@ -69,4 +69,7 @@
+
+ namespace {
++
++armv4t::Interpreter::Result interpret_with_runtime_bus(
++    armv4t::CPUState& cpu, gba::GbaBus& bus, const armv4t::Instr& insn, uint32_t* cycles);
+
+ // ── Self-heal coverage bookkeeping ─────────────────────────────────
+@@ -838,5 +841,7 @@
+             return 1;
+         }
+-        bus->set_bios_access_enabled(pc < 0x00004000u);
++        const bool in_bios = pc < 0x00004000u;
++        bus->set_bios_access_enabled(in_bios);
++        if (in_bios) bus->latch_bios_prefetch(pc, was_thumb);
+         if (g_runtime_insn_trace) runtime_insn_fp();
+
+@@ -850,6 +855,5 @@
+
+         std::uint32_t cyc = 1;
+-        armv4t::Interpreter::Result r =
+-            armv4t::Interpreter::step(cpu, *bus, insn, &cyc);
++        auto r = interpret_with_runtime_bus(cpu, *bus, insn, &cyc);
+         ++bridged_insns;
+
+@@ -1099,7 +1103,7 @@
+ // device-materialization timing is now matched. NOT used for the instruction FETCH
+ // (code fetches don't route through the bridge in the recomp either).
+-struct ForceInterpBus : armv4t::Bus {
++struct RuntimeDataBus : armv4t::Bus {
+     gba::GbaBus* raw;
+-    explicit ForceInterpBus(gba::GbaBus* b) : raw(b) {}
++    explicit RuntimeDataBus(gba::GbaBus* b) : raw(b) {}
+     uint8_t  read8 (uint32_t a) override { return bus_read_u8(a); }
+     uint16_t read16(uint32_t a) override { return bus_read_u16(a); }
+@@ -1120,4 +1124,11 @@
+     }
+ };
++
++armv4t::Interpreter::Result interpret_with_runtime_bus(
++    armv4t::CPUState& cpu, gba::GbaBus& bus, const armv4t::Instr& insn, uint32_t* cycles) {
++    RuntimeDataBus data(&bus);
++    return armv4t::Interpreter::step(cpu, data, insn, cycles);
++}
++
+ }  // namespace
+
+@@ -1168,8 +1179,6 @@
+     // the recomp); the instruction fetch above stayed on the raw bus, as in the
+     // recomp (generated code does not re-fetch its own opcode via the bridge).
+-    ForceInterpBus fib(bus);
+     std::uint32_t cyc = 1;
+-    const armv4t::Interpreter::Result r =
+-        armv4t::Interpreter::step(cpu, fib, insn, &cyc);
++    const auto r = interpret_with_runtime_bus(cpu, *bus, insn, &cyc);
+
+     if (r == armv4t::Interpreter::Result::NotImplemented ||

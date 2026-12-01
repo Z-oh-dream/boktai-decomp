@@ -1,0 +1,30 @@
+diff --git a/runner/src/io.cpp b/runner/src/io.cpp
+--- a/runner/src/io.cpp
++++ b/runner/src/io.cpp
+@@ -61,2 +61,4 @@
+ bool     g_vcount_match[2] = {false, false};
++constexpr unsigned long long kDisplayScanlineCycles = 2130;
++constexpr unsigned long long kDisplayHBlankStart = 1584;
+ bool     g_in_vblank = false;      // DISPSTAT VBlank flag latch
+@@ -3441,10 +3443,9 @@
+     // several scanlines and wakes the ARM7 service on the wrong interrupt.
+-    static const unsigned long long SCAN = 2130, LINES = 263;
++    static const unsigned long long SCAN = kDisplayScanlineCycles, LINES = 263;
+     static const unsigned long long FRAME = SCAN * LINES;
+-    static const unsigned long long HBLANK_START = 1584;
+     auto hblank_index = [](unsigned long long c) -> unsigned long long {
+-        return c < HBLANK_START ? 0ull
+-                                : (c - HBLANK_START) / SCAN + 1ull;
++        return c < kDisplayHBlankStart ? 0ull
++                                       : (c - kDisplayHBlankStart) / SCAN + 1ull;
+     };
+     const unsigned long long previous_hblank = hblank_index(g_display_last);
+     const unsigned long long current_hblank = hblank_index(cyc);
+@@ -3639,3 +3640,7 @@
+             uint16_t v = g_dispstat[cpu] & 0xFFB8u;        // enable + LYC bits
+             if (g_in_vblank) v |= 0x0001u;                  // VBlank flag
++            // A guest can poll HBlank within a scheduler slice.
++            const auto system_cycles = cpu == 0 ? g_runtime_cycles >> 1 : g_runtime_cycles;
++            if (system_cycles % kDisplayScanlineCycles >= kDisplayHBlankStart)
++                v |= 0x0002u;
+             if (g_vcount_match[cpu]) v |= 0x0004u;          // latched at line start

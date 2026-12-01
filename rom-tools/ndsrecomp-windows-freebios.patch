@@ -1,0 +1,359 @@
+--- a/recompiler/src/main.cpp
++++ b/recompiler/src/main.cpp
+@@ -994,6 +994,9 @@
+                 return false;
+             }
+             std::fprintf(f, "static const uint8_t %s_bytes[] = {", symbol);
++            // Keep zero-length validations rejected by the runtime, but emit
++            // valid C for toolchains that reject an empty array initializer.
++            if (size == 0u) std::fputs("0u", f);
+             const uint32_t offset = source - rom_base;
+             for (uint32_t i = 0; i < size; ++i) {
+                 if ((i & 15u) == 0u) std::fputs("\n    ", f);
+--- a/runner/CMakeLists.txt
++++ b/runner/CMakeLists.txt
+@@ -71,6 +71,7 @@
+ option(NDS_BOOTSTRAP_FIRMWARE
+     "Build with BIOS banks only so guest-produced firmware RAM can be captured"
+     OFF)
++option(NDS_FREEBIOS_ONLY "Require the open BIOS for direct-boot builds" OFF)
+ option(NDS_ENABLE_COMPUTE_RENDERER
+     "Build the selected melonDS accelerated renderer (OpenGL 4.3 context)"
+     ON)
+@@ -470,11 +471,15 @@
+     set_target_properties(nds_banks PROPERTIES IMPORTED_LOCATION "${NDS_PREBUILT_BANK_ARCHIVE}")
+     message(STATUS "Reusing bank archive ${_bank_archive_sha256}; release inventory checks remain required")
+ else()
++if(NOT NDS_FREEBIOS_ONLY)
++    set(RETAIL_BIOS_BANKS
++        ${GEN}/arm9_bios.c
++        ${GEN}/arm9_bios_dispatch.c
++        ${GEN}/arm7_bios.c
++        ${GEN}/arm7_bios_dispatch.c)
++endif()
+ add_library(nds_banks STATIC
+-    ${GEN}/arm9_bios.c
+-    ${GEN}/arm9_bios_dispatch.c
+-    ${GEN}/arm7_bios.c
+-    ${GEN}/arm7_bios_dispatch.c
++    ${RETAIL_BIOS_BANKS}
+     ${GEN}/freebios_arm9.c
+     ${GEN}/freebios_arm9_dispatch.c
+     ${GEN}/freebios_arm7.c
+@@ -494,6 +499,7 @@
+     ${NDS_SM64DS_BANK_DIR}
+     ${TITLE_GROUP_DIRS})
+ endif()
++if(NOT MSVC)
+ set_source_files_properties(
+     ${GEN}/arm9_bios.c ${GEN}/arm9_bios_dispatch.c
+     ${GEN}/arm7_bios.c ${GEN}/arm7_bios_dispatch.c
+@@ -504,6 +510,7 @@
+     ${SM64DS_BANK_SOURCES}
+     ${TITLE_BANK_SOURCES}
+     PROPERTIES COMPILE_OPTIONS "-Wno-unused-variable;-Wno-unused-but-set-variable")
++endif()
+ if(SM64DS_BANK_SOURCES AND NOT MSVC)
+     # Game banks are on the hot path (the ARM7 runtime-RAM bank carries the
+     # sound engine); boot correctness is gate-proven (G1/G2/G3), so compile
+@@ -825,6 +832,7 @@
+     src/frontend_config.cpp
+     src/relative_mouse_touch.cpp
+     "${NDS_RECOMP_UI_ROOT}/src/common/recomp_runtime_ui.c"
++    "${NDS_RECOMP_UI_ROOT}/src/common/launcher_theme_overrides.c"
+     src/frontend.cpp
+     src/cpu_render_handoff.cpp
+     src/main.cpp
+@@ -1109,6 +1118,9 @@
+     "${NDS_RECOMP_UI_ROOT}/src"
+     "${NDS_RECOMP_UI_ROOT}/src/common")
+ ndsrecomp_link_tomlpp(nds_runner)
++if(MSVC)
++    target_compile_definitions(nds_runner PRIVATE NOMINMAX)
++endif()
+ if(NOT MSVC)
+     # Unmodified upstream melonDS sources carry their own warning posture;
+     # keep the runner's -Wall -Wextra signal clean without editing vendored
+@@ -1232,6 +1244,9 @@
+     # boot.  Interaction-specific captures are optional and are registered
+     # only when the complete extended set has been generated locally.
+     target_compile_definitions(nds_runner PRIVATE NDS_HAVE_FW_EXTENDED_BANKS=1)
++endif()
++if(NDS_FREEBIOS_ONLY)
++    target_compile_definitions(nds_runner PRIVATE NDS_FREEBIOS_ONLY=1)
+ endif()
+ if(SM64DS_BANK_SOURCES)
+     target_compile_definitions(nds_runner PRIVATE NDS_HAVE_SM64DS_BANKS=1)
+--- a/runner/src/dispatch_timing.h
++++ b/runner/src/dispatch_timing.h
+@@ -43,6 +43,9 @@
+
+ #include <cstdint>
+ #include <string>
++#if defined(_MSC_VER)
++#include <intrin.h>
++#endif
+
+ // Why a dispatch entry was entered. Mirrors the source buckets in
+ // NdsDispatchStats; GENERIC is the residual (dynamic PC writes and other
+@@ -127,7 +130,11 @@
+
+ inline uint64_t tick_now() {
+ #if defined(NDS_DISPATCH_TIMING_TSC)
++#if defined(_MSC_VER)
++    return __rdtsc();
++#else
+     return __builtin_ia32_rdtsc();
++#endif
+ #else
+     return tick_now_slow();
+ #endif
+--- a/runner/src/main.cpp
++++ b/runner/src/main.cpp
+@@ -1652,6 +1652,12 @@
+
+     if (cli_generated_firmware) frontend_options.generated_firmware = true;
+     if (cli_freebios) frontend_options.freebios = true;
++#ifdef NDS_FREEBIOS_ONLY
++    if (!frontend_options.freebios) {
++        std::fprintf(stderr, "this direct-boot build requires --freebios\n");
++        return 1;
++    }
++#endif
+     if (frontend_options.freebios &&
+         frontend_options.boot_mode != NdsBootMode::Direct) {
+         // A reimplemented BIOS cannot boot the firmware menu (melonDS
+@@ -2220,12 +2226,15 @@
+                                   g_dispatch_freebios_arm9_len, 0xFFFF0000u);
+             nds_register_dispatch(NDS_ARM7, g_dispatch_freebios_arm7,
+                                   g_dispatch_freebios_arm7_len, 0x00000000u);
+-        } else {
++        }
++#ifndef NDS_FREEBIOS_ONLY
++        else {
+             nds_register_dispatch(NDS_ARM9, g_dispatch_arm9_bios,
+                                   g_dispatch_arm9_bios_len, 0xFFFF0000u);
+             nds_register_dispatch(NDS_ARM7, g_dispatch_arm7_bios,
+                                   g_dispatch_arm7_bios_len, 0x00000000u);
+         }
++#endif
+ #ifndef NDS_BOOTSTRAP_FIRMWARE
+         nds_register_dispatch(NDS_ARM9, g_dispatch_fw_arm9_early,
+                               g_dispatch_fw_arm9_early_len, 0xFFFF0000u);
+--- a/runner/src/runtime_arm.cpp
++++ b/runner/src/runtime_arm.cpp
+@@ -28,6 +28,7 @@
+
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <cstddef>
+ #include <deque>
+ #if defined(NDS_PROFILE_HLE_HEAT)
+@@ -1631,7 +1632,7 @@
+
+ // CLZ helper (ARMv5).
+ extern "C" uint32_t runtime_clz(uint32_t v) {
+-    return v ? static_cast<uint32_t>(__builtin_clz(v)) : 32u;
++    return static_cast<uint32_t>(std::countl_zero(v));
+ }
+ // ARM7TDMI early-termination multiply timing. ARM9 uses its separate static
+ // numI combine, so this runtime value is ignored on that path.
+--- a/runner/vendor/melonds/GPU3D.cpp
++++ b/runner/vendor/melonds/GPU3D.cpp
+@@ -2467,7 +2467,11 @@
+                     break;
+
+                 default:
++#if defined(_MSC_VER)
++                    __assume(false);
++#else
+                     __builtin_unreachable();
++#endif
+                 }
+             }
+         }
+--- a/runner/vendor/melonds/NonStupidBitfield.h
++++ b/runner/vendor/melonds/NonStupidBitfield.h
+@@ -25,6 +25,7 @@
+
+ #include <initializer_list>
+ #include <algorithm>
++#include <bit>
+
+ namespace melonDS
+ {
+@@ -118,7 +119,7 @@
+             done:;
+             }
+
+-            BitIdx = __builtin_ctzll(RemainingBits);
++            BitIdx = std::countr_zero(RemainingBits);
+             RemainingBits &= ~(1ULL << BitIdx);
+
+             if ((Size & 0x3F) && BitIdx >= Size)
+@@ -175,7 +176,7 @@
+         {
+             if (Data[i])
+             {
+-                u32 idx = __builtin_ctzll(Data[i]);
++                u32 idx = std::countr_zero(Data[i]);
+                 if (idx + i * 64 < Size)
+                     return {*this, i, idx, Data[i] & ~(1ULL << idx)};
+             }
+@@ -224,7 +225,7 @@
+         for (int i = 0; i < DataLength; i++)
+         {
+             if (Data[i])
+-                return i * 64 + __builtin_ctzll(Data[i]);
++                return i * 64 + std::countr_zero(Data[i]);
+         }
+         return -1;
+     }
+@@ -234,7 +235,7 @@
+         for (int i = DataLength - 1; i >= 0; i--)
+         {
+             if (Data[i])
+-                return i * 64 + (63 - __builtin_clzll(Data[i]));
++                return i * 64 + (63 - std::countl_zero(Data[i]));
+         }
+         return -1;
+     }
+--- a/runner/vendor/melonds/net/Net_Slirp.cpp
++++ b/runner/vendor/melonds/net/Net_Slirp.cpp
+@@ -19,6 +19,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <cerrno>
++#include <chrono>
+ #include "Net.h"
+ #include "Net_Slirp.h"
+ #include "FIFO.h"
+@@ -26,11 +27,11 @@
+
+ #include <libslirp.h>
+
+-#ifdef __WIN32__
++#ifdef _WIN32
+-	#include <ws2tcpip.h>
++    #include <ws2tcpip.h>
+ #else
+-	#include <sys/socket.h>
++    #include <sys/socket.h>
+-	#include <netdb.h>
++    #include <netdb.h>
+-	#include <poll.h>
++    #include <poll.h>
+-	#include <time.h>
++    #include <time.h>
+ #endif
+@@ -48,29 +49,12 @@
+
+ const u8 kServerMAC[6] = {0x00, 0xAB, 0x33, 0x28, 0x99, 0x44};
+
+-#ifdef __WIN32__
+-
++#ifdef _WIN32
+ #define poll WSAPoll
+-
+-// https://stackoverflow.com/questions/5404277/porting-clock-gettime-to-windows
+-
+-struct timespec { long tv_sec; long tv_nsec; };
+-#define CLOCK_MONOTONIC 1312
+-
+-int clock_gettime(int, struct timespec *spec)
+-{
+-    __int64 wintime;
+-    GetSystemTimeAsFileTime((FILETIME*)&wintime);
+-    wintime -=116444736000000000LL;                 //1jan1601 to 1jan1970
+-    spec->tv_sec  = wintime / 10000000LL;           //seconds
+-    spec->tv_nsec = wintime % 10000000LL * 100;     //nano-seconds
+-    return 0;
+-}
+-
+-#endif // __WIN32__
+-
+-
+-ssize_t Net_Slirp::SlirpCbSendPacket(const void* buf, size_t len, void* opaque) noexcept
++#endif
++
++
++slirp_ssize_t Net_Slirp::SlirpCbSendPacket(const void* buf, size_t len, void* opaque) noexcept
+ {
+     if (len > 2048)
+     {
+@@ -96,9 +80,8 @@
+
+ int64_t SlirpCbClockGetNS(void* opaque)
+ {
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
+ }
+
+ void* SlirpCbTimerNew(SlirpTimerCb cb, void* cb_opaque, void* opaque)
+@@ -456,7 +439,7 @@
+     if (events & SLIRP_POLL_IN) evt |= POLLIN;
+     if (events & SLIRP_POLL_OUT) evt |= POLLWRNORM;
+
+-#ifndef __WIN32__
++#ifndef _WIN32
+     // CHECKME
+     if (events & SLIRP_POLL_PRI) evt |= POLLPRI;
+     if (events & SLIRP_POLL_ERR) evt |= POLLERR;
+@@ -564,7 +547,7 @@
+                 // directly from here (this runs on the dedicated worker
+                 // thread; net_ring_push may only ever be called from the
+                 // emulation thread).
+-#ifdef __WIN32__
++#ifdef _WIN32
+                 LastPollErrorCode.store(WSAGetLastError(), std::memory_order_relaxed);
+ #else
+                 LastPollErrorCode.store(errno, std::memory_order_relaxed);
+--- a/runner/vendor/melonds/net/Net_Slirp.h
++++ b/runner/vendor/melonds/net/Net_Slirp.h
+@@ -28,7 +28,7 @@
+
+ #include <libslirp.h>
+
+-#ifdef __WIN32__
++#ifdef _WIN32
+     #include <ws2tcpip.h>
+ #else
+     #include <poll.h>
+@@ -104,7 +104,7 @@
+     static const SlirpCb cb;
+     static int SlirpCbGetREvents(int idx, void* opaque) noexcept;
+     static int SlirpCbAddPoll(int fd, int events, void* opaque) noexcept;
+-    static ssize_t SlirpCbSendPacket(const void* buf, size_t len, void* opaque) noexcept;
++    static slirp_ssize_t SlirpCbSendPacket(const void* buf, size_t len, void* opaque) noexcept;
+     void HandleDNSFrame(u8* data, int len) noexcept;
+
+     Platform::SendPacketCallback Callback;
+--- a/runner/vendor/melonds/net/libslirp/glib/glib.h
++++ b/runner/vendor/melonds/net/libslirp/glib/glib.h
+@@ -34,7 +34,13 @@
+ #define GLIB_CHECK_VERSION(x, y, z) 1
+ #define G_STATIC_ASSERT(...)
+ #define g_assert assert
++#if defined(_MSC_VER)
++#define G_UNLIKELY(x) (x)
++#define GLIB_SHIM_UNREACHABLE() __assume(0)
++#else
+ #define G_UNLIKELY(x) __builtin_expect(x, 0)
++#define GLIB_SHIM_UNREACHABLE() __builtin_unreachable()
++#endif
+
+ #define g_return_if_fail(expr) \
+     do {                       \
+@@ -63,7 +69,7 @@
+ #define g_assert_not_reached() \
+     do { \
+         assert(false && "g_assert_not_reached"); \
+-        __builtin_unreachable(); \
++        GLIB_SHIM_UNREACHABLE(); \
+     } while (false)
+
+ #define GLIB_SIZEOF_VOID_P 8

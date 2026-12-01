@@ -1,0 +1,19 @@
+{
+  "frames": 1280,
+  "first_screen_difference": null,
+  "first_register_difference": null,
+  "first_cycle_difference": null,
+  "registers_match": true,
+  "differing_cpus": [],
+  "native_path_exercised": true,
+  "forced_interpreter_lookups": 41055830,
+  "final_screen_hashes": [
+    "8123c216413f82bbaa0339c27a43d9822c2a043e20662b27c97874429b996e9a",
+    "355d3ed2f1beb86f12039a56fa1e59edd055b1e220946a50a67eb05fbcd590da"
+  ],
+  "expected_final_screen_hashes": [
+    "8123c216413f82bbaa0339c27a43d9822c2a043e20662b27c97874429b996e9a",
+    "355d3ed2f1beb86f12039a56fa1e59edd055b1e220946a50a67eb05fbcd590da"
+  ],
+  "final_screens_match_expected": true
+}

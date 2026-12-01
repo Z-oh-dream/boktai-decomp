@@ -1,0 +1,86 @@
+diff --git a/src/runtime/runtime_arm_default_aborts.cpp b/src/runtime/runtime_arm_default_aborts.cpp
+--- a/src/runtime/runtime_arm_default_aborts.cpp
++++ b/src/runtime/runtime_arm_default_aborts.cpp
+@@ -158,8 +158,7 @@
+ }
+
+ void reject_strict_interpreter(uint32_t pc,const char* path) {
+-    const char* value=std::getenv("GBARECOMP_STRICT_STATIC");
+-    if (!value || !value[0] || value[0]=='0') return;
++    if (!gbarecomp::runtime_strict_static_requested()) return;
+     std::fprintf(stderr,"runtime_arm: STRICT_STATIC %s interpreter execution for "
+         "pc=0x%08X is forbidden; use verified AOT coverage.\n",path,pc);
+     runtime_trace_dump_recent(96);
+diff --git a/src/runtime/runtime_bus_bridge.cpp b/src/runtime/runtime_bus_bridge.cpp
+--- a/src/runtime/runtime_bus_bridge.cpp
++++ b/src/runtime/runtime_bus_bridge.cpp
+@@ -124,6 +124,7 @@
+ #endif
+ static unsigned long long g_runtime_yielded_vblank_start = 0;
+ static bool g_session_execution = false;
++static bool g_session_strict_static = false;
+ static const void* g_session_private_memory_owner = nullptr;
+ static std::uint64_t g_session_private_memory_deadline = 0;
+ static bool (*g_session_private_memory_owner_check)(const void*, const gba::GbaBus&) = nullptr;
+@@ -1346,8 +1347,18 @@
+     ++g_idle_disturb_epoch;
+     ++g_runtime_state_epoch;
+ }
++namespace {
++bool strict_static_from_env() {
++    const char* value = std::getenv("GBARECOMP_STRICT_STATIC");
++    return value && value[0] && value[0] != '0';
++}
++}
++bool runtime_strict_static_requested() {
++    return g_session_execution ? g_session_strict_static : strict_static_from_env();
++}
+ void runtime_session_execution(bool enabled) {
+     g_runtime_native_region_context=enabled?0u:1u;
++    g_session_strict_static = enabled && strict_static_from_env();
+     g_session_execution = enabled;
+     g_session_instruction_started = false;
+     g_session_slice = false;
+@@ -1361,6 +1372,12 @@
+ void runtime_session_begin_slice(std::uint64_t deadline) {
+     g_session_instruction_started = false; g_session_slice = true;
+     g_session_slice_stopped = false; g_session_slice_deadline = deadline;
++}
++bool runtime_session_defer_interp_step(std::uint32_t pc) {
++    g_cpu.R[15] = pc;
++    if (g_session_instruction_started) return gbarecomp::runtime_suspend_dispatch();
++    g_session_slice = false;
++    return false;
+ }
+ void runtime_session_ram_dispatch_boundary(std::uint32_t pc) {
+     if (!g_session_execution) return;
+diff --git a/src/runtime/runtime_bus_bridge.h b/src/runtime/runtime_bus_bridge.h
+--- a/src/runtime/runtime_bus_bridge.h
++++ b/src/runtime/runtime_bus_bridge.h
+@@ -53,9 +53,11 @@
+ // harness. CPU instructions accrue cycle debt; the session advances devices
+ // for every machine on one timeline. No machine's hardware runs ahead.
+ void runtime_session_execution(bool enabled);
++bool runtime_strict_static_requested();
+ void runtime_session_begin_instruction();
+ void runtime_session_begin_slice(std::uint64_t deadline);
+ void runtime_session_ram_dispatch_boundary(std::uint32_t pc);
++bool runtime_session_defer_interp_step(std::uint32_t pc);
+ // Reviewed IRQ services may publish private RAM as one native operation. The
+ // caller first rendezvous through runtime_session_ram_dispatch_boundary(),
+ // proves every memory range/alias and supplies the complete emulated cost.
+diff --git a/tools/link_session/main.cpp b/tools/link_session/main.cpp
+--- a/tools/link_session/main.cpp
++++ b/tools/link_session/main.cpp
+@@ -111,9 +111,8 @@
+                 m.execution.session_interp_step = [](std::uint32_t pc) {
+                     // Let the scheduler settle the preceding native instruction
+                     // before interpreting this one.
+-                    runtime_session_ram_dispatch_boundary(pc);
+-                    g_cpu.R[15] = pc;
+-                    runtime_force_interp_step();
++                    if (!runtime_session_defer_interp_step(pc))
++                        runtime_force_interp_step();
+                 };
+                 if (const auto* mode = std::getenv("GBARECOMP_FORCE_INTERP"); mode && std::string_view(mode) == "1")
+                     m.execution.force_interp = [](std::uint32_t, int) { return 1; };

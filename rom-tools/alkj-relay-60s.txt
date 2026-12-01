@@ -1,0 +1,29 @@
+# Select DS Wireless, load the battle save and create an original group.
+keys all 1 4
+touch all 100 49
+keys all 1 4
+frames 120
+touch 1 179 144
+touch 1 159 181
+frames 180
+wireless
+keys 1 1 30
+keys 1 1 30
+frames 180
+touch guests 100 40
+touch guests 159 182
+frames 240
+# Confirm the roster, the default rules and then each original loadout.
+touch 1 186 144
+keys 1 1 30
+keys 1 1 30
+frames 220
+touch 1 186 144
+keys 1 1 30
+keys 1 1 30
+frames 280
+keys all 1 30
+touch all 185 160
+keys all 1 30
+frames 480
+result 12000
