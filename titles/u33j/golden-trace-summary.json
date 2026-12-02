@@ -1,0 +1,48 @@
+{
+  "scenario": "original-local-room",
+  "source_rom_sha256": "0b170fc99def2ca5bdebbfd642327e135304adba1e3e0bfd5d66cdd298adb90f",
+  "result": [
+    2,
+    3986,
+    3986,
+    3986
+  ],
+  "seats": [
+    {
+      "version": 3,
+      "game": "U33J",
+      "seat": 1,
+      "seats": 2,
+      "rom_sha256": "0b170fc99def2ca5bdebbfd642327e135304adba1e3e0bfd5d66cdd298adb90f",
+      "save_sha256": "5fbcb935c9003c58df9f6b6a08520f1c996f3e7b1e4fa48034a5f28c69364fc6",
+      "checkpoint_sha256": "e87b3cc7cf48efef7264e115e46a4df8a8d125ff7d9212715c564f145bffdfe4",
+      "settings_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "core_sha256": "7ff3163305d0d1e80853ebfcf51427ed9c0dab624d4ec3aac2b973d482c02b46",
+      "frames": 5506,
+      "input_transitions": 11,
+      "snapshots": 5387,
+      "battle_frame": 1283,
+      "result_frame": 5456,
+      "missing_battle_snapshots": 0,
+      "trace_sha256": "a693fdaebe8815e974508b6f00f547217b274d9200e21bb6223a0a95e032b6d0"
+    },
+    {
+      "version": 3,
+      "game": "U33J",
+      "seat": 2,
+      "seats": 2,
+      "rom_sha256": "0b170fc99def2ca5bdebbfd642327e135304adba1e3e0bfd5d66cdd298adb90f",
+      "save_sha256": "5fbcb935c9003c58df9f6b6a08520f1c996f3e7b1e4fa48034a5f28c69364fc6",
+      "checkpoint_sha256": "e87b3cc7cf48efef7264e115e46a4df8a8d125ff7d9212715c564f145bffdfe4",
+      "settings_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "core_sha256": "7ff3163305d0d1e80853ebfcf51427ed9c0dab624d4ec3aac2b973d482c02b46",
+      "frames": 5507,
+      "input_transitions": 11,
+      "snapshots": 5386,
+      "battle_frame": 1285,
+      "result_frame": 5458,
+      "missing_battle_snapshots": 0,
+      "trace_sha256": "094037abe516f224dd29b2db2d61a98bd2119296fb871ea109a05c6a809044dd"
+    }
+  ]
+}

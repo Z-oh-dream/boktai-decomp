@@ -1,4 +1,5 @@
 target/
+/outputs/
 __pycache__/
 private-*/
 *.gba
@@ -8,6 +9,7 @@ private-*/
 *.sgm
 *.ml1
 *.ml1.gz
+*.bstrace
 *.bin
 *.exe
 *.dll

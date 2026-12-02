@@ -1,0 +1,23 @@
+{
+  "status": "passed",
+  "verified_outputs": {
+    "U32J": {
+      "png": 5748,
+      "wav": 324,
+      "maps": 279,
+      "traces": 2
+    },
+    "U33J": {
+      "png": 8322,
+      "wav": 401,
+      "maps": 287,
+      "traces": 2
+    },
+    "ALKJ": {
+      "png": 1301,
+      "wav": 1039,
+      "maps": 75,
+      "traces": 2
+    }
+  }
+}

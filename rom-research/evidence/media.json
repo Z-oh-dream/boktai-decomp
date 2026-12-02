@@ -1,0 +1,17 @@
+{
+  "U32J": {
+    "tile_previews": 41,
+    "mp2k_entries": 1000,
+    "pcm_samples": 324
+  },
+  "U33J": {
+    "tile_previews": 47,
+    "mp2k_entries": 1483,
+    "pcm_samples": 401
+  },
+  "ALKJ": {
+    "texture_previews": 1301,
+    "waves": 1039,
+    "pcm_wav": 1039
+  }
+}

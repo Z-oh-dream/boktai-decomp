@@ -10,6 +10,7 @@
 
 ## 工具入口
 
+- [原版 ROM 提取与 GoldenTrace](rom-research/README.md) 给出三作资源导出、实际双席对战录制、逐帧比较及校验命令。
 - [重编译、资源提取和逐帧验证说明](rom-tools/README.md) 列出上游锁定版本、补丁顺序和各验证命令。
 - `rom-tools/gba-recomp-probe/` 构建两款 GBA 共用的验证运行器和本机会话库。每个 ROM 版本使用独立构建目录。
 - `rom-tools/prepare-ds-recomp.py` 从本机 ALKJ ROM 生成代码段输入与校验清单。DS 使用独立的 ndsrecomp 运行器。

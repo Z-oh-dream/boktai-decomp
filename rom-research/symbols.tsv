@@ -1,0 +1,17 @@
+game	space	address	name	evidence
+U32J	ROM offset	0x005B0D90	ResourceDirectory	日文原版地址，11 个组由目录和归档边界验证
+U32J	ROM offset	0x005B0CE4	ResourceDirectory	简中 2012-02-06 地址
+U32J	ROM offset	0x0025E56C	Mp2kSongTable	1000 个连续记录，验证曲头、音轨和声部指针
+U32J	ROM offset	0x00DA9E68	WeaponTable	日文原版地址，66 条 36 字节记录按原作 ID 排列
+U32J	ROM offset	0x00DAA7B0	ArmorTable	日文原版地址，37 条 8 字节记录，Thumb 0x080659C2 按 8 字节索引
+U32J	IWRAM	0x03002C68	CableBattleControllerPtr	VBA-M 双席录制进入阶段 12 和 14，结算分数一致
+U33J	ROM offset	0x00614D6C	ResourceDirectory	日文原版和简中 2016-07-12 地址
+U33J	ROM offset	0x0026456C	Mp2kSongTable	1483 个连续记录，验证曲头、音轨和声部指针
+U33J	ROM offset	0x006058D0	BikeCategoryLimits	六类上限，Thumb 0x08041A20 使用该表限定配件 ID
+U33J	ROM offset	0x006048A8	ModifierTableRegistry	GCL 键 0xF3A3 指向 Thumb 0x0811E330，按 o/t/w/s/b 读取 48 条配件参数
+U33J	EWRAM	0x020004B4	LinkRaceControllerPtr	VBA-M 双席录制验证阶段 0x11/1 和 0x14/4
+ALKJ	ARM9 overlay 65	0x020FADD8	SabataWeaponCandidateLimit	值为 3，写入无线对战控制器 +0xCC8
+ALKJ	ARM9 overlay 65	0x020FAE10	DjangoWeaponCandidateLimit	值为 6，从 1 开始遍历，写入无线对战控制器 +0xCD0
+ALKJ	ARM9 overlay 65	0x020FAB0C	WirelessItemSlotLimit	值为 8，扫描无线对战控制器 +0xCE0 的有效项
+ALKJ	ARM9 overlay 65	0x020B13A0	WirelessLoadoutRegistry	GCL 键 0x5FB605 指向 ARM9 0x020FAC50，L2 与 M2 的 i 列表各含六个道具 ID
+ALKJ	ARM9 RAM	0x020A65A0	WirelessBattleControllerPtr	melonDS 双席录制验证阶段 0x31 和 0x33，双方原作结算一致

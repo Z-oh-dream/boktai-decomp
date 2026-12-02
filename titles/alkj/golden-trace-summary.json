@@ -1,0 +1,48 @@
+{
+  "scenario": "original-local-room",
+  "source_rom_sha256": "0918875a071382be3155be36de8a7cd34613eba250e0b32bc3be20b8998b550c",
+  "result": [
+    2,
+    3600,
+    0,
+    0
+  ],
+  "seats": [
+    {
+      "version": 3,
+      "game": "ALKJ",
+      "seat": 1,
+      "seats": 2,
+      "rom_sha256": "0918875a071382be3155be36de8a7cd34613eba250e0b32bc3be20b8998b550c",
+      "save_sha256": "aedd1a07bf708448c49afe8058e459e8117b5773b6cc5516ce6e9c2384a951e1",
+      "checkpoint_sha256": "22948f367a10fd91267e051e3c93a968b604c34591ebf7cabfd95eeecd9b1a40",
+      "settings_sha256": "be2e3695bcf3c5b1e4c509dd633ef2d68212d7d6a52d36be1ac51c9d1adf3ec7",
+      "core_sha256": "451e0f771d7d42a72760197fb01972b88cbd0ca6cb310ed7f1e3bc646bb18ced",
+      "frames": 6441,
+      "input_transitions": 3,
+      "snapshots": 4166,
+      "battle_frame": 2276,
+      "result_frame": 6436,
+      "missing_battle_snapshots": 0,
+      "trace_sha256": "9a96653075c7605e4aa8b7a813940a0e65410ce6433f03b7a62e89c38dcb4bdf"
+    },
+    {
+      "version": 3,
+      "game": "ALKJ",
+      "seat": 2,
+      "seats": 2,
+      "rom_sha256": "0918875a071382be3155be36de8a7cd34613eba250e0b32bc3be20b8998b550c",
+      "save_sha256": "aedd1a07bf708448c49afe8058e459e8117b5773b6cc5516ce6e9c2384a951e1",
+      "checkpoint_sha256": "663561a5b96a75426d1755c7f9b1fb520fb5fd4d63a783c5f4ac41ffae8efd4f",
+      "settings_sha256": "ef755c329e95c789ebcdf6b75d709c972ebdefdf181e9dae2c3edbc7f574a254",
+      "core_sha256": "451e0f771d7d42a72760197fb01972b88cbd0ca6cb310ed7f1e3bc646bb18ced",
+      "frames": 6439,
+      "input_transitions": 3,
+      "snapshots": 4153,
+      "battle_frame": 2287,
+      "result_frame": 6434,
+      "missing_battle_snapshots": 0,
+      "trace_sha256": "ed6cbd700344428f1941a42ee33793682f51199fe9d1ee7844b9cc8e86d1666a"
+    }
+  ]
+}

@@ -1,0 +1,240 @@
+diff --git a/native/ds.cpp b/native/ds.cpp
+index f05bbdc..4c76211 100644
+--- a/native/ds.cpp
++++ b/native/ds.cpp
+@@ -426,3 +426,13 @@ GDS int gds_battle_result(int32_t* outcome) {
+ GDS uint64_t gds_frame_fingerprint() {
+     return console ? frame_fingerprint(console->MainRAM, console->MainRAMMask + 1) : 0;
+ }
++
++GDS int gds_battle_snapshot(uint8_t* output, int capacity) {
++    constexpr int size = 0xD30 + 4 * 0x16;
++    if (!console || !alkjBattle || !lan || launch.step < 3) return 0;
++    const auto battle = ramRecord(battleController, size);
++    if (!battle || (battle & 3)) return 0;
++    if (!output || capacity < size) return -1;
++    std::memcpy(output, console->MainRAM + battle, size);
++    return size;
++}
+diff --git a/native/gba.cpp b/native/gba.cpp
+index 1680107..e997524 100644
+--- a/native/gba.cpp
++++ b/native/gba.cpp
+@@ -199,6 +199,19 @@ GDS uint64_t gds_frame_fingerprint() {
+     return frame_fingerprint(g_internalRAM, 0x8000, frame_fingerprint(g_workRAM, 0x40000));
+ }
+ 
++// The trace holds the active original-game session record, without writing RAM.
++GDS int gds_battle_snapshot(uint8_t* output, int capacity) {
++    if (!loaded) return 0;
++    using namespace boksol::gba_battle;
++    const bool race = std::memcmp(g_rom + 0xac, "U33J", 4) == 0;
++    const auto* record = race ? boktai3_session(g_workRAM) : boktai2_session(g_workRAM, g_internalRAM);
++    if (!record || (race ? !boktai3_link_race(record) : !boktai2::watchBattle)) return 0;
++    const int size = race ? boktai3_finish_ticks + 8 : 756;
++    if (capacity < size || !output) return -1;
++    std::memcpy(output, record, size);
++    return size;
++}
++
+ GDS int gds_battle_status() { return boktai3::watchRace ? boktai3::setupStatus() : boktai2::battleStatus(); }
+ 
+ GDS int gds_request_race_setup() { return boktai3::requestSetup() ? 1 : 0; }
+diff --git a/src/BattleLaunch.cs b/src/BattleLaunch.cs
+index 97aeade..791d6dd 100644
+--- a/src/BattleLaunch.cs
++++ b/src/BattleLaunch.cs
+@@ -16,7 +16,7 @@ namespace Boksol
+         private const string Original = "ORIGINAL";
+ 
+         public static async Task<PreparedRom> Prepare(Game game, string data, GameImage image, byte[] save,
+-            string coreRoot, CodeMatch match, CancellationToken stop)
++            string coreRoot, CodeMatch match, CancellationToken stop, bool preserveRomBytes = false)
+         {
+             byte[] checkpoint = null;
+             bool direct = false;
+@@ -44,7 +44,7 @@ namespace Boksol
+                     {
+                         if (!BattleSaves.CanBuildBoktai2Start(game, save, image.Hash))
+                             return BattleSaves.ReadStart(game, save, image.Hash);
+-                        var candidate = game.PrepareBattle(data, role, image, save);
++                        var candidate = game.PrepareBattle(data, role, image, save, preserveRomBytes: preserveRomBytes);
+                         return CoreSession.BuildBoktai2Start(game, candidate, coreRoot);
+                     }, stop);
+                 var peers = await match.ExchangeAll(checkpoint == null ? Original : Checkpoint, TimeSpan.FromSeconds(20), stop);
+@@ -54,7 +54,7 @@ namespace Boksol
+             }
+             return await Task.Run(() =>
+             {
+-                var rom = game.PrepareBattle(data, role, image, save, checkpoint);
++                var rom = game.PrepareBattle(data, role, image, save, checkpoint, preserveRomBytes);
+                 rom.DirectDs = direct;
+                 Boktai2Loadout.Stage(game, data, image, rom);
+                 Boktai3Garage.Stage(game, data, image, rom);
+diff --git a/src/CoreSession.cs b/src/CoreSession.cs
+index 67b2414..cffee3d 100644
+--- a/src/CoreSession.cs
++++ b/src/CoreSession.cs
+@@ -121,9 +121,11 @@ namespace Boksol
+                 int kind = game.KnownHash != rom.Hash ? 0 : game.IsDs ? 4 : game.Id == "boktai2" ? 2 : 0;
+                 int role = match?.Seat ?? 0;
+                 string save = Path.ChangeExtension(rom.Path, ".sav");
+-                trace = FrameTrace.Open(game, rom, state, save, library, match);
+-                if (trace != null && core.Fingerprint == null)
++                bool traceRequested = !String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BOKSOL_TRACE_DIRECTORY"));
++                bool snapshotsRequested = Environment.GetEnvironmentVariable("BOKSOL_TRACE_SNAPSHOTS") == "1";
++                if (traceRequested && (core.Fingerprint == null || (snapshotsRequested && core.ReadSnapshot == null)))
+                     throw new IOException("游戏核心不支持逐帧记录，请更新游戏核心。");
++                trace = FrameTrace.Open(game, rom, state, save, library, match);
+                 int loaded = await Task.Run(() => core.Open(rom.Path, save, state, kind, role));
+                 stop.ThrowIfCancellationRequested();
+                 if (loaded < 0) throw new IOException("游戏核心无法读取对战起点或设置。");
+@@ -258,8 +260,10 @@ namespace Boksol
+                         disconnected.Completion.GetAwaiter().GetResult();
+                         throw new IOException("远程游戏连接已断开。");
+                     }
+-                    if (directWireless) core.AllowWirelessPhase(Volatile.Read(ref wirelessGate));
+-                    if (Interlocked.Exchange(ref raceSetup, 0) != 0) core.RequestRaceSetup();
++                    int gate = directWireless ? Volatile.Read(ref wirelessGate) : 0;
++                    if (directWireless) core.AllowWirelessPhase(gate);
++                    bool raceRequested = Interlocked.Exchange(ref raceSetup, 0) != 0;
++                    if (raceRequested) core.RequestRaceSetup();
+                     bool present = !directWireless || Volatile.Read(ref showWireless) != 0;
+                     int position = present ? Volatile.Read(ref touch) : -1;
+                     int keys = present ? Volatile.Read(ref keyboard) | Volatile.Read(ref automatic) : 0;
+@@ -277,7 +281,8 @@ namespace Boksol
+                     if (present && length > 0 && length <= samples.Length) output.Write(samples, length);
+                     if (result > 0)
+                     {
+-                        if (trace != null) trace.Write(keys, x, y, core.Fingerprint(), pixels);
++                        if (trace != null) trace.Write(keys, x, y, core.Fingerprint(), pixels,
++                            core.ReadSnapshot, BattleStatus, gate, raceRequested);
+                         if (present) Present(pixels);
+                         if (IsRemote) Interlocked.Increment(ref frameNumber);
+                     }
+@@ -588,6 +593,8 @@ namespace Boksol
+         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+         internal delegate ulong FingerprintCore();
+         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
++        internal delegate int SnapshotCore([Out] byte[] data, int capacity);
++        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+         internal delegate int BattleResultCore([Out] int[] values);
+         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+         internal delegate void CloseCore();
+@@ -601,6 +608,7 @@ namespace Boksol
+         public readonly StepCore Step;
+         public readonly AudioCore Audio;
+         public readonly FingerprintCore Fingerprint;
++        public readonly SnapshotCore ReadSnapshot;
+         public readonly PollCore BattleStatus;
+         public readonly BattleResultCore ReadBattleResult;
+         public readonly PollCore BeginWireless;
+@@ -623,6 +631,8 @@ namespace Boksol
+                 Audio = Load<AudioCore>("gds_audio");
+                 IntPtr fingerprint = GetProcAddress(module, "gds_frame_fingerprint");
+                 if (fingerprint != IntPtr.Zero) Fingerprint = Marshal.GetDelegateForFunctionPointer<FingerprintCore>(fingerprint);
++                IntPtr snapshot = GetProcAddress(module, "gds_battle_snapshot");
++                if (snapshot != IntPtr.Zero) ReadSnapshot = Marshal.GetDelegateForFunctionPointer<SnapshotCore>(snapshot);
+                 IntPtr battle = GetProcAddress(module, "gds_battle_status");
+                 if (battle != IntPtr.Zero) BattleStatus = Marshal.GetDelegateForFunctionPointer<PollCore>(battle);
+                 IntPtr score = GetProcAddress(module, "gds_battle_result");
+diff --git a/src/FrameTrace.cs b/src/FrameTrace.cs
+index 68a3d63..93e1b6b 100644
+--- a/src/FrameTrace.cs
++++ b/src/FrameTrace.cs
+@@ -13,14 +13,16 @@ namespace Boksol
+         private readonly FileStream file;
+         private readonly BinaryWriter trace;
+         private readonly SHA256 hash = SHA256.Create();
++        private readonly byte[] snapshot;
+         private byte[] image;
+         private uint frames;
+         private bool sealedTrace;
+ 
+-        private FrameTrace(FileStream file)
++        private FrameTrace(FileStream file, bool captureSnapshots)
+         {
+             this.file = file;
+             trace = new BinaryWriter(file, Encoding.ASCII, leaveOpen: true);
++            if (captureSnapshots) snapshot = new byte[4096];
+         }
+ 
+         public static FrameTrace Open(Game game, PreparedRom rom, string state, string save,
+@@ -33,11 +35,12 @@ namespace Boksol
+                 "-" + Guid.NewGuid().ToString("N").Substring(0, 10) + ".bstrace";
+             var file = new FileStream(Path.Combine(folder, name), FileMode.CreateNew, FileAccess.Write,
+                 FileShare.Read, 65536);
+-            var result = new FrameTrace(file);
++            bool captureSnapshots = Environment.GetEnvironmentVariable("BOKSOL_TRACE_SNAPSHOTS") == "1";
++            var result = new FrameTrace(file, captureSnapshots);
+             try
+             {
+                 result.trace.Write(Encoding.ASCII.GetBytes("BOKTRACE"));
+-                result.trace.Write((ushort)2);
++                result.trace.Write((ushort)(captureSnapshots ? 3 : 2));
+                 result.trace.Write((byte)Array.IndexOf(Game.All, game));
+                 result.trace.Write((byte)(match?.Seat ?? 0));
+                 result.trace.Write((byte)(match?.Count ?? 1));
+@@ -78,9 +81,13 @@ namespace Boksol
+             using (var input = File.OpenRead(source)) trace.Write(hash.ComputeHash(input));
+         }
+ 
+-        public void Write(int keys, int x, int y, ulong memory, int[] pixels)
++        public void Write(int keys, int x, int y, ulong memory, int[] pixels,
++            NativeGameCore.SnapshotCore readSnapshot, int phase, int gate, bool raceSetup)
+         {
+             if (frames == UInt32.MaxValue) throw new IOException("逐帧记录已达到长度上限。");
++            int size = readSnapshot == null || snapshot == null ? 0 : readSnapshot(snapshot, snapshot.Length);
++            if (size < 0 || (snapshot != null && size > snapshot.Length))
++                throw new IOException("原作对战快照长度无效。");
+             if (image == null) image = new byte[checked(pixels.Length * 4)];
+             Buffer.BlockCopy(pixels, 0, image, 0, image.Length);
+             trace.Write((byte)1);
+@@ -90,6 +97,14 @@ namespace Boksol
+             trace.Write(y);
+             trace.Write(memory);
+             trace.Write(hash.ComputeHash(image));
++            if (snapshot != null)
++            {
++                trace.Write((byte)phase);
++                trace.Write((byte)gate);
++                trace.Write(raceSetup);
++                trace.Write((ushort)size);
++                trace.Write(snapshot, 0, size);
++            }
+         }
+ 
+         public void Finish()
+diff --git a/src/Games.cs b/src/Games.cs
+index 5a56280..f002738 100644
+--- a/src/Games.cs
++++ b/src/Games.cs
+@@ -107,10 +107,11 @@ namespace Boksol
+             return rom;
+         }
+ 
+-        public PreparedRom PrepareBattle(string dataRoot, string role, GameImage image, byte[] save, byte[] start = null)
++        public PreparedRom PrepareBattle(string dataRoot, string role, GameImage image, byte[] save, byte[] start = null,
++            bool preserveRomBytes = false)
+         {
+             string branch = role + "-battle-" + Hash(save).Substring(0, 16);
+-            var rom = WriteImage(dataRoot, branch, image);
++            var rom = WriteImage(dataRoot, branch, image, preserveRomBytes);
+             string saveName = System.IO.Path.ChangeExtension(rom.Path, ".sav");
+             AtomicWrite(saveName, save);
+             if (!IsDs)
+@@ -173,12 +174,12 @@ namespace Boksol
+             return rom;
+         }
+ 
+-        private PreparedRom WriteImage(string dataRoot, string profile, GameImage image)
++        private PreparedRom WriteImage(string dataRoot, string profile, GameImage image, bool preserveRomBytes = false)
+         {
+             string folder = Path.Combine(dataRoot, "game-data", Id, image.Hash, profile);
+             Directory.CreateDirectory(folder);
+             string copy = Path.Combine(folder, Id + Extension);
+-            byte[] content = GbaOfficialText.Apply(this, image);
++            byte[] content = preserveRomBytes ? image.Content : GbaOfficialText.Apply(this, image);
+             string storedHash = content == image.Content ? image.Hash : Hash(content);
+             if (!File.Exists(copy) || ReadHash(copy) != storedHash) AtomicWrite(copy, content);
+             return new PreparedRom(copy, image.Hash);

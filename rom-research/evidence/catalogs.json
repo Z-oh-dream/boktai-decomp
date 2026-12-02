@@ -1,0 +1,21 @@
+{
+  "U32J": {
+    "weapon_records": 66,
+    "default_affix_records": 48,
+    "default_affix_ids": 31,
+    "affix_label_slots": 37,
+    "armor_records": 37
+  },
+  "U33J": {
+    "bike_part_ids": 60,
+    "bike_part_stat_records": 48,
+    "equipment_label_records": 97
+  },
+  "ALKJ": {
+    "weapon_candidate_ids": 8,
+    "item_slots": 8,
+    "stage_loadout_records": 14,
+    "stage_loadout_sources": 2,
+    "observed_item_ids": 6
+  }
+}
