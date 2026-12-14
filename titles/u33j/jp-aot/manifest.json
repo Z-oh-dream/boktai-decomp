@@ -1,0 +1,27 @@
+{
+  "game": "U33J",
+  "revision": "jp",
+  "rom_sha256": "0b170fc99def2ca5bdebbfd642327e135304adba1e3e0bfd5d66cdd298adb90f",
+  "rom_size": 16777216,
+  "sites_by_mode": {
+    "thumb": {
+      "ranges": 4802,
+      "rom_sites": 189730,
+      "iwram_sites": 173,
+      "observed_sites": 38103
+    },
+    "arm": {
+      "ranges": 26,
+      "rom_sites": 1057,
+      "iwram_sites": 1025,
+      "observed_sites": 430
+    }
+  },
+  "unique_rom_bytes": 383688,
+  "ranges_sha256_lf": "0f2c266dc0316db16cc57026b9daa25ccd37566b2ce71e06f1104ce12b31265c",
+  "rust_sha256_lf": {
+    "u33j_thumb_generated.rs": "9f9439ed1db68e31c0842f0d9f8af9911e7bcd6a4566ca5b96863940f385a547",
+    "u33j_arm_generated.rs": "92521e2500cfeeb1f8ec735b60947146ba07289ddab51c1f15b5c7db164f5995",
+    "u33j_dispatch_generated.rs": "7d41a77e408fa79e203adde2815cf671c1b42c3d198a343ea44ab988ad6e954d"
+  }
+}

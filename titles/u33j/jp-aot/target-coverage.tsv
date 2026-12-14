@@ -1,0 +1,6 @@
+name	mode	entry	entry_in_aot	compiled_slots	window_slots
+serial_send_step	thumb	0x082225FC	0	0	168
+serial_start	thumb	0x08222CA0	1	6	8
+archive_lookup	thumb	0x0821A490	1	44	44
+resource_directory_lookup	thumb	0x0821A4E8	1	27	28
+name_index_lookup	thumb	0x0821A454	1	29	30

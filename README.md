@@ -1,6 +1,6 @@
 # boksol 三作重编译资源
 
-这里集中维护《续・我们的太阳》《新・我们的太阳》和《我们的太阳 DS》的重编译源码、补丁、分析入口及复测记录。客户端、信令服务与开发交接见私有仓库的 [Relay-main](https://github.com/Z-oh-dream/boksol-private/tree/Relay-main)。本次资源以源码提交 [a61d878](https://github.com/Z-oh-dream/boksol-private/commit/a61d878f38dc3aa57634bfdf13f8daf5fb982f0a) 为基准，三作的函数入口表来自工作区先前整理的重编译包。
+这里集中维护《续・我们的太阳》《新・我们的太阳》和《我们的太阳 DS》的重编译源码、补丁、分析入口及复测记录。客户端、信令服务与开发交接见私有仓库的 [Relay-main](https://github.com/Z-oh-dream/boksol-private/tree/Relay-main)。初始资源以源码提交 [a61d878](https://github.com/Z-oh-dream/boksol-private/commit/a61d878f38dc3aa57634bfdf13f8daf5fb982f0a) 为基准，三作的函数入口表来自工作区先前整理的重编译包。
 
 | 作品 | 入口与本机复现 |
 | --- | --- |
@@ -10,6 +10,7 @@
 
 ## 工具入口
 
+- [U33J 日文原版摩托战 Rust AOT](titles/u33j/jp-aot/README.md) 提供 4,828 个重编译区间、直接调用表和从本地 ROM 生成 Rust 库的命令。
 - [原版 ROM 提取与 GoldenTrace](rom-research/README.md) 给出三作资源导出、实际双席对战录制、逐帧比较及校验命令。
 - [重编译、资源提取和逐帧验证说明](rom-tools/README.md) 列出上游锁定版本、补丁顺序和各验证命令。
 - `rom-tools/gba-recomp-probe/` 构建两款 GBA 共用的验证运行器和本机会话库。每个 ROM 版本使用独立构建目录。
