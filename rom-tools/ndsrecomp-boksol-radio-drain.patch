@@ -1,0 +1,73 @@
+--- a/runner/src/boksol_tape.h
++++ b/runner/src/boksol_tape.h
+@@ -10,6 +10,8 @@
+ namespace bk_tape {
+ inline FILE* stream = nullptr;
+ inline bool replay = false;
++inline unsigned drain_seat = 0;
++inline FILE* drain = nullptr;
+ inline unsigned frame = 0, received = 0, sent = 0;
+ inline uint64_t samples = 0;
+ [[noreturn]] inline void fail(const char* what) {
+@@ -54,6 +56,7 @@
+         seat < 1 || seat > count || !(flags & 1u)) fail("mode");
+     char path[64]{};
+     std::snprintf(path, sizeof(path), "qa-seat%u.bkt", seat);
++    if (!replay && (flags & 16u)) drain_seat = seat;
+     stream = std::fopen(path, replay ? "rb" : "wbx");
+     if (!stream) fail("open tape");
+     const uint32_t header[]{0x32544b42, seat, count, flags};
+@@ -66,6 +69,16 @@
+     transfer(p, size * count);
+     return count;
+ }
++// The first replica to settle keeps servicing local radio until the peer
++// settles. Keep that traffic outside the sealed frame replay. Flush every
++// record because the client may terminate a draining process at any time.
++inline void drain_packet(char direction, const void* data, uint32_t size) {
++    if (!drain) return;
++    if (std::fputc(direction, drain) == EOF ||
++        std::fwrite(&size, sizeof(size), 1, drain) != 1 ||
++        std::fwrite(data, 1, size, drain) != size || std::fflush(drain))
++        fail("drain packet");
++}
+ inline void finish() {
+     tag('Z');
+     if (!frame || !received || !sent || !samples) fail("empty session");
+@@ -73,6 +86,14 @@
+     const int error = std::fclose(stream);
+     stream = nullptr;
+     if (error) fail("close");
++    if (drain_seat) {
++        char path[64]{};
++        std::snprintf(path, sizeof(path), "qa-seat%u.bkd", drain_seat);
++        drain = std::fopen(path, "wbx");
++        const uint32_t header[]{0x31444b42, drain_seat, frame, received, sent};
++        if (!drain || std::fwrite(header, sizeof(header), 1, drain) != 1 ||
++            std::fflush(drain)) fail("drain header");
++    }
+     std::fprintf(stderr, "BKT2 %s frames=%u rx=%u tx=%u pcm=%llu\n",
+ #ifdef BOKSOL_DS_RUST_CLOCK
+         replay ? "clock-checked" : "recorded",
+--- a/runner/src/wifi_net.cpp
++++ b/runner/src/wifi_net.cpp
+@@ -1174,7 +1174,8 @@
+             }
+             const int result = bk_tape::replay ? size : via_relay ? ::send(socket_, bytes, size, 0) :
+                 ::sendto(socket_, bytes, size, 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+-            if (bk_tape::stream && result != size) bk_tape::fail("send");
++            if ((bk_tape::stream || bk_tape::drain) && result != size) bk_tape::fail("send");
++            if (bk_tape::drain) bk_tape::drain_packet('T', bytes, size);
+             if (result != SOCKET_ERROR) {
+                 sent = len;
+                 stats_frames_sent_.fetch_add(1, std::memory_order_relaxed);
+@@ -1251,7 +1252,9 @@
+                     bk_tape::transfer(datagram, got);
+                 }
+                 ++bk_tape::received;
++            } else if (bk_tape::drain) {
++                bk_tape::drain_packet('D', datagram, got);
+             }
+             frame.payload.assign(datagram + header_bytes, datagram + header_bytes + len);
+
+             // Receiving a validated datagram is the first authoritative

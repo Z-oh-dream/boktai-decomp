@@ -1,0 +1,10 @@
+addr	rom	cpu	image	isa	kind	name	args_ret	status	note_ref	summary
+0x02000800	ALKJ	arm9	main	arm	entry	arm9_entry	unknown	verified	rom-map.md	ARM9 启动入口
+0x02380000	ALKJ	arm7	main	arm	entry	arm7_entry	unknown	verified	rom-map.md	ARM7 启动入口
+0x020102e0	ALKJ	arm9	main	arm	fn	register_callback_pair	r1,r2=callbacks	inferred	notes/wireless.md	无线任务回调注册调用目标
+0x02105258	ALKJ	arm9	ov65	arm	site	rematch_stop_pc	unknown	tentative	notes/wireless.md	第31版重赛停机点，所属函数未确认
+0x020a65a0	ALKJ	arm9	ram	data	ptr	kBattle	ptr32	verified	notes/battle-state.md	对战记录指针槽
+0x02119f70	ALKJ	arm9	ram	data	ptr	kRadio	ptr32	verified	notes/wireless.md	无线记录指针槽
+0x023138b0	ALKJ	arm9	ram	data	struct	kWireless	base	verified	notes/wireless.md	无线状态基址
+0x02314890	ALKJ	arm9	ram	data	struct	kRule	base	verified	notes/battle-state.md	房主规则选择基址
+0x02315060	ALKJ	arm9	ram	data	struct	kLoadout	base	verified	notes/battle-state.md	配装选择基址

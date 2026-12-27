@@ -1,0 +1,54 @@
+--- a/runner/src/io.cpp
++++ b/runner/src/io.cpp
+@@ -725,9 +725,7 @@
+ uint16_t g_fifocnt[2] = {0, 0};       // persistent bits: 2,10,14,15
+ uint32_t g_fifo_lastrx[2] = {0, 0};
+
+-void fifo_send(int c, uint32_t v) {
+-    if (!(g_fifocnt[c] & 0x8000u)) return;            // FIFOs disabled
+-    if (g_fifo_cnt[c] >= 16) { g_fifocnt[c] |= 0x4000u; return; }  // full → error
++static void fifo_trace_send(int c, uint32_t v) {
+     if (c == 0) ++g_counts.fifo9to7;
+     else ++g_counts.fifo7to9;
+     const uint64_t count = c == 0 ? g_counts.fifo9to7 : g_counts.fifo7to9;
+@@ -741,6 +739,32 @@
+         v,
+     };
+     brk_check();
++}
++
++#ifdef BOKSOL_DS_RUST_CLOCK
++struct BoksolFifo {
++    uint32_t (*words)[16];
++    int *count, *head;
++    uint16_t *control;
++    uint32_t *last;
++    void (*trace)(int, uint32_t);
++    void (*raise)(int, uint32_t);
++};
++static_assert(sizeof(int) == 4);
++extern "C" uint32_t boksol_ds_fifo(const BoksolFifo*, uint32_t, uint32_t, uint32_t);
++static const BoksolFifo fifo_state{
++    g_fifo, g_fifo_cnt, g_fifo_head, g_fifocnt, g_fifo_lastrx, fifo_trace_send,
++    [](int cpu, uint32_t bits) { nds_raise_irq(cpu, bits); }
++};
++void fifo_send(int c, uint32_t v) { boksol_ds_fifo(&fifo_state, c, 0, v); }
++uint32_t fifo_recv(int c) { return boksol_ds_fifo(&fifo_state, c, 1, 0); }
++uint16_t fifocnt_read(int c) { return uint16_t(boksol_ds_fifo(&fifo_state, c, 2, 0)); }
++void fifocnt_write(int c, uint16_t v) { boksol_ds_fifo(&fifo_state, c, 3, v); }
++#else
++void fifo_send(int c, uint32_t v) {
++    if (!(g_fifocnt[c] & 0x8000u)) return;            // FIFOs disabled
++    if (g_fifo_cnt[c] >= 16) { g_fifocnt[c] |= 0x4000u; return; }  // full → error
++    fifo_trace_send(c, v);
+     bool was_empty = (g_fifo_cnt[c] == 0);
+     g_fifo[c][(g_fifo_head[c] + g_fifo_cnt[c]) % 16] = v;
+     ++g_fifo_cnt[c];
+@@ -783,6 +807,7 @@
+     if (v & 0x4000u) keep = 0;                          // write-1 acks error
+     g_fifocnt[c] = keep | (v & 0x8404u);               // store enable + IRQ enables
+ }
++#endif
+
+ // DMA0..3 (0x040000B0..0x040000DF), one bank per CPU.  Transfers run on the
+ // system bus and stall their owning CPU; they are not CPU loads/stores and so

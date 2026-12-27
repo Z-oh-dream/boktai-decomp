@@ -1,0 +1,13 @@
+--- a/recompiler/armv4t/execution_region.h
++++ b/recompiler/armv4t/execution_region.h
+@@ -1,5 +1,10 @@
+ #pragma once
++
++#if defined(NDS_FLAT_GENERATED_BODY) && defined(NDS_STATIC_CPU) && NDS_STATIC_CPU == 1
++#error ARM7 banks require instruction code generation. Regenerate without --flat-execution.
++#endif
++
+ #include "runtime_arm.h"
+
+ // Flat AOT extension. Only active registers/flags are local. Privileged bank
+ // changes use the reference single-step path after publishing this state.

@@ -1,0 +1,34 @@
+--- a/runner/src/boksol_alkj.h
++++ b/runner/src/boksol_alkj.h
+@@ -110,16 +110,24 @@
+         }
+         if (phase < 0x31 || phase > 0x33) return {step_};
+         const auto limit = read<uint16_t>(battle + 0xcc0);
++        const auto completed = read<uint16_t>(battle + 0xcbc);
++        const auto rounds = read<uint16_t>(battle + 0xcc2);
++        const bool valid_limit = limit == 3600 || limit == 7200 || limit == 10800;
++        const bool valid_rounds = rounds == 1 || rounds == 3 || rounds == 5;
+         const auto timer = record(AlkjRoundTime::clock_pointer, AlkjRoundTime::task_size);
+-        if (timer)
+-            round_time_.observe(read<uint32_t>(timer + AlkjRoundTime::callback_offset),
+-                read<uint32_t>(timer + AlkjRoundTime::remaining_offset), limit);
++        if (timer) {
++            const auto callback = read<uint32_t>(timer + AlkjRoundTime::callback_offset);
++            const auto remaining = read<uint32_t>(timer + AlkjRoundTime::remaining_offset);
++            round_time_.observe(callback, remaining, limit);
++            // The BKSDS02 payload after a zero result count is reserved.
++            constexpr uint32_t live_clock_tag = 0x4b434c41u;
++            if (step_ == 3 && phase != 0x33 && callback == 0x020fc7e8 && valid_limit &&
++                valid_rounds && completed < rounds && remaining && remaining <= limit)
++                return {step_, 0, (uint32_t{completed} << 16) | remaining, limit, live_clock_tag};
++        }
+         if (step_ != 3 || phase != 0x33) return {step_};
+-        const auto completed = read<uint16_t>(battle + 0xcbc);
+         const auto mask = read<uint16_t>(battle + 0xcbe);
+-        const auto rounds = read<uint16_t>(battle + 0xcc2);
+-        if ((rounds != 1 && rounds != 3 && rounds != 5) || completed != rounds ||
+-            (limit != 3600 && limit != 7200 && limit != 10800) || mask == 0 || mask > 15)
++        if (!valid_rounds || completed != rounds || !valid_limit || mask == 0 || mask > 15)
+             return {step_};
+ 
+         std::array<uint32_t, 7> result{step_, seats_, round_time_.duration(completed, limit)};

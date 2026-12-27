@@ -1,0 +1,174 @@
+--- a/runner/src/boksol_alkj.h
++++ b/runner/src/boksol_alkj.h
+@@ -36,6 +36,10 @@
+             read<uint32_t>(kWireless + 0x58) == 0 && read<uint16_t>(battle + 0xcbe) == 0;
+     }
+
++    // Only enabled for the same-process two-match QA script.
++    void watch_rematch() { watch_rematch_ = true; }
++    bool rematching() const { return rematching_; }
++
+     void advance(unsigned gate, bool wait_for_round_seeds) {
+         if (!automatic_) {
+             if (rules_pending_ && rules_available())
+@@ -50,6 +54,23 @@
+         if (step_ == 3) {
+             // The original game creates a new equipment task between rounds.
+             const auto completed = read<uint16_t>(battle + 0xcbc);
++            if (result_seen_ && !rematching_ && completed == 0) {
++                rematching_ = true;
++                round_time_ = {};
++                rules_pending_ = seat_ == 1;
++                loadout_pending_ = true;
++                submitted_ = false;
++            }
++            if (rematching_ && !submitted_ && gate >= 2) {
++                if (rules_pending_) {
++                    const auto rule = find_task(0x02101314, rules_available);
++                    if (rule) submit_rules(battle, rule);
++                }
++                if (!rules_pending_) {
++                    const auto loadout = find_task(0x020f9c48, loadout_available);
++                    if (loadout) advance_loadout(loadout);
++                }
++            }
+             if ((phase == 0x31 || phase == 0x32) && completed > 0 &&
+                 completed < read<uint16_t>(battle + 0xcc2) && (!wait_for_round_seeds || gate >= 2))
+                 advance_loadout();
+@@ -86,14 +107,7 @@
+
+         if (seat_ == 1 && phase == 0x2e && read<uint32_t>(kRule + 8) == 0x02101314 && rules_available()) {
+             step_ = 2;
+-            if (gate >= 2 && rules_pending_ && read<uint32_t>(kRule + 0x204) == 0) {
+-                write<uint16_t>(battle + 0xcc0, (rules_[0] + 1) * 3600);
+-                write<uint16_t>(battle + 0xcc2, rules_[1] * 2 + 1);
+-                write<uint16_t>(battle + 0xcc4, rules_[2]);
+-                write<uint16_t>(kRule + 0x1c4, 1);
+-                write<uint32_t>(kRule + 0x1e8, read<uint32_t>(kRule + 0x1e8) | 0x80000);
+-                rules_pending_ = false;
+-            }
++            if (gate >= 2) submit_rules(battle);
+         }
+         if (phase != 0x31) return;
+         if (seat_ != 1 && (flags & 0x200) && step_ < 2) step_ = 2;
+@@ -162,7 +176,9 @@
+             found |= 1u << seat;
+             result[3 + seat] = wins;
+         }
+-        return found == (1u << seats_) - 1 ? result : std::array<uint32_t, 7>{step_};
++        if (found != (1u << seats_) - 1) return {step_};
++        if (watch_rematch_ && rounds == 1) result_seen_ = true;
++        return result;
+     }
+
+ private:
+@@ -170,6 +186,7 @@
+     static constexpr uint32_t kWireless = 0x023138b0, kRule = 0x02314890, kLoadout = 0x02315060;
+     const unsigned seat_, seats_;
+     bool automatic_ = false, rules_pending_ = false, loadout_pending_ = false;
++    bool watch_rematch_ = false, result_seen_ = false, rematching_ = false;
+     bool sealed_ = false, submitted_ = false;
+     unsigned step_ = 0, frame_ = 0, retry_at_ = 0, full_frames_ = 0;
+     std::array<uint8_t, 3> rules_{}, loadout_{};
+@@ -205,35 +222,58 @@
+         pending = false;
+     }
+
+-    static bool rules_available() {
+-        return read<uint32_t>(0x02314a20) == 0x0230b250 && read<uint32_t>(0x02314a34) == 0x0230c438 &&
+-            read<uint32_t>(0x02314a48) == 0x0230c42c && read<uint8_t>(0x02314a4c) <= 2;
+-    }
+-
+-    static bool loadout_available() {
+-        return read<uint32_t>(0x0231537c) == 0x02235857 && read<uint32_t>(0x02315380) == 0x0223586b &&
+-            read<uint32_t>(0x02315384) == 0x02235861 && read<uint32_t>(0x02315390) == 0x35 &&
+-            read<uint32_t>(0x02315398) == 0x21 && read<uint16_t>(0x023153d8) == 3 &&
+-            read<uint16_t>(0x023153da) == 5 && read<uint16_t>(0x023153dc) == 6;
+-    }
+-
+-    bool advance_loadout() {
+-        if (read<uint32_t>(kLoadout + 8) != 0x020f9c48 || !loadout_available()) return false;
+-        const auto state = read<uint16_t>(kLoadout + 0x316);
+-        if (state == 3 && read<uint32_t>(kLoadout + 0x33c) == 3)
+-            write<uint32_t>(kLoadout + 0x33c, 181);
++    // Rematch tasks can be allocated in different slots in the ALKJ task pool.
++    // Require one active callback and its matching menu layout.
++    static uint32_t find_task(uint32_t callback, bool (*valid)(uint32_t)) {
++        uint32_t match = 0;
++        for (uint32_t task = 0x02310000; task < 0x02320000; task += 4) {
++            if (read<uint32_t>(task + 8) != callback || !valid(task)) continue;
++            if (match) return 0;
++            match = task;
++        }
++        return match;
++    }
++
++    static bool rules_available(uint32_t rule = kRule) {
++        return read<uint32_t>(rule + 0x190) == 0x0230b250 && read<uint32_t>(rule + 0x1a4) == 0x0230c438 &&
++            read<uint32_t>(rule + 0x1b8) == 0x0230c42c && read<uint8_t>(rule + 0x1bc) <= 2;
++    }
++
++    static bool loadout_available(uint32_t loadout = kLoadout) {
++        return read<uint32_t>(loadout + 0x31c) == 0x02235857 && read<uint32_t>(loadout + 0x320) == 0x0223586b &&
++            read<uint32_t>(loadout + 0x324) == 0x02235861 && read<uint32_t>(loadout + 0x330) == 0x35 &&
++            read<uint32_t>(loadout + 0x338) == 0x21 && read<uint16_t>(loadout + 0x378) == 3 &&
++            read<uint16_t>(loadout + 0x37a) == 5 && read<uint16_t>(loadout + 0x37c) == 6;
++    }
++
++    void submit_rules(uint32_t battle, uint32_t rule = kRule) {
++        if (rules_pending_ && read<uint32_t>(rule + 0x204) == 0) {
++            write<uint16_t>(battle + 0xcc0, (rules_[0] + 1) * 3600);
++            write<uint16_t>(battle + 0xcc2, rules_[1] * 2 + 1);
++            write<uint16_t>(battle + 0xcc4, rules_[2]);
++            write<uint16_t>(rule + 0x1c4, 1);
++            write<uint32_t>(rule + 0x1e8, read<uint32_t>(rule + 0x1e8) | 0x80000);
++            rules_pending_ = false;
++        }
++    }
++
++    bool advance_loadout(uint32_t loadout = kLoadout) {
++        if (read<uint32_t>(loadout + 8) != 0x020f9c48 || !loadout_available(loadout)) return false;
++        const auto state = read<uint16_t>(loadout + 0x316);
++        if (state == 3 && read<uint32_t>(loadout + 0x33c) == 3)
++            write<uint32_t>(loadout + 0x33c, 181);
+         if (state == 4 && (loadout_pending_ || step_ == 3)) {
+-            apply_loadout();
+-            write<uint16_t>(kLoadout + 0x316, 6);
+-            write<uint32_t>(kLoadout + 0x33c, 0);
++            apply_loadout(loadout);
++            write<uint16_t>(loadout + 0x316, 6);
++            write<uint32_t>(loadout + 0x33c, 0);
+             submitted_ = true;
+         }
+         return true;
+     }
+
+-    void apply_loadout() {
+-        apply_options(0x023153ac, loadout_, loadout_pending_);
+-        write<uint16_t>(0x023153d4 + 2 * loadout_[0], loadout_[1]);
++    void apply_loadout(uint32_t loadout = kLoadout) {
++        apply_options(loadout + 0x34c, loadout_, loadout_pending_);
++        write<uint16_t>(loadout + 0x374 + 2 * loadout_[0], loadout_[1]);
+     }
+
+     static void request_group(uint32_t group, uint32_t action) {
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -101,6 +101,7 @@
+         }
+     }
+     const bool sync_room = restored && seats && std::getenv("BOKSOL_DS_SYNC_ROOM");
++    if (sync_room && std::getenv("BOKSOL_TEST_DS_REMATCH")) room.watch_rematch();
+     const bool share_early_finish = sync_room && std::getenv("BOKSOL_DS_EARLY_FINISH");
+     const bool observe_inputs = !sync_room && seats && std::getenv("BOKSOL_DS_INPUT_OBSERVER");
+     const bool revival_seed = observe_inputs && std::getenv("BOKSOL_DS_REVIVAL_SEED");
+@@ -239,7 +240,8 @@
+                 const auto time = audit_pointer(AlkjRoundTime::clock_pointer, AlkjRoundTime::task_size);
+                 const auto callback = time ? audit_word(time + AlkjRoundTime::callback_offset) : 0u;
+                 const auto remaining = time ? audit_word(time + AlkjRoundTime::remaining_offset) : 0u;
+-                const auto round = nds_boksol_original_round();
++                // Keep the native round on the pipe. The audit spans both matches.
++                const auto round = nds_boksol_original_round() + unsigned(room.rematching());
+ #ifdef BOKSOL_DS_AOT
+                 if (remaining != audit_remaining || round != audit_round || state[1] != 0) {
+                     unsigned long long counts[4]{};

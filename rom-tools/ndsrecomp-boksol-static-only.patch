@@ -1,0 +1,122 @@
+--- a/runner/CMakeLists.txt
++++ b/runner/CMakeLists.txt
+@@ -801,6 +801,19 @@
+ target_include_directories(nds_armv4t PUBLIC
+     ${NDS_ARM_RECOMP_INCLUDE_DIRS})
+
++option(BOKSOL_STATIC_ONLY "Build the ALKJ runner without the ARM interpreter" OFF)
++if(BOKSOL_STATIC_ONLY)
++    if(NOT BOKSOL_DS_OBJECT OR NOT EXISTS "${BOKSOL_DS_OBJECT}" OR
++       TITLE_BANK_SOURCES OR NDS_PREBUILT_BANK_ARCHIVE OR NDS_SM64DS_BANK_DIR OR
++       NDS_MKDS_PERFORMANCE OR NDS_MPH_PERFORMANCE OR NDS_ARM9_DYNARMIC_ENABLED OR
++       NDS_ARM7_NATIVE OR NDS_OFFLINE_ARM7 OR NOT NDS_FREEBIOS_ONLY)
++        message(FATAL_ERROR "Static ALKJ requires Rust, FreeBIOS and no title banks or native translation")
++    endif()
++    set(_boksol_dispatch src/boksol_static.cpp)
++    set_property(SOURCE src/runtime_arm.cpp APPEND PROPERTY COMPILE_DEFINITIONS BOKSOL_STATIC_ONLY=1)
++else()
++    set(_boksol_dispatch src/tier3.cpp)
++endif()
+ add_executable(nds_runner
+     src/arm9_native.cpp
+     src/runtime_arm.cpp
+@@ -838,7 +851,7 @@
+     src/gpu2d.cpp
+     src/gpu3d.cpp
+     src/title_patches.cpp
+-    src/tier3.cpp
++    ${_boksol_dispatch}
+     src/coverage_manifest.cpp
+     src/diagnostics.cpp
+     src/dispatch_timing.cpp
+@@ -1194,7 +1207,10 @@
+ endif()
+ target_compile_definitions(nds_banks PRIVATE NDS_BOKSOL_SEED_FILTER=1)
+ target_compile_definitions(nds_runner PRIVATE NDS_BOKSOL_SEED_FILTER=1)
+-target_link_libraries(nds_runner PRIVATE nds_banks nds_support nds_armv4t slirp)
++target_link_libraries(nds_runner PRIVATE nds_banks nds_support slirp)
++if(NOT BOKSOL_STATIC_ONLY)
++    target_link_libraries(nds_runner PRIVATE nds_armv4t)
++endif()
+ if(NDS_MKDS_PERFORMANCE)
+     if(TARGET nds_performance_banks)
+         target_link_libraries(nds_runner PRIVATE nds_performance_banks)
+--- a/runner/src/runtime_arm.cpp
++++ b/runner/src/runtime_arm.cpp
+@@ -99,6 +99,9 @@
+             ",\"crs_scan_iters\":" + std::to_string(s.crs_scan_iters) + "}";
+     }
+ #ifdef BOKSOL_DS_AOT
++#ifdef BOKSOL_STATIC_ONLY
++    out += ",\"boksol_static_only\":true";
++#endif
+     out += ",\"rust_insns9\":" + std::to_string(boksol_steps[0]) +
+            ",\"rust_insns7\":" + std::to_string(boksol_steps[1]) +
+            ",\"unresolved9\":" + std::to_string(boksol_misses[0]) +
+@@ -1348,6 +1351,9 @@
+
+ static void enter_swi_vector(uint32_t swi_imm);
+ extern "C" void runtime_exception_return(uint32_t new_pc);
++#ifdef BOKSOL_STATIC_ONLY
++void boksol_note_missing_site() { ++boksol_misses[g_nds_active]; }
++#endif
+ bool boksol_static_run(bool single_step) {
+     if (g_nds_force_tier3) return false;
+     const bool nine = g_nds_active == NDS_ARM9;
+--- /dev/null
++++ b/runner/src/boksol_static.cpp
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: MPL-2.0
++// Scheduler ABI for the interpreter-free runner. No environment setting
++// can turn a missing instruction into an interpreted step.
++#include "tier3.h"
++#include "runtime_arm.h"
++#include "state.h"
++#include <cstdio>
++#include <cstdlib>
++#ifdef _WIN32
++#include <process.h>
++#else
++#include <unistd.h>
++#endif
++
++extern bool boksol_static_run(bool);
++extern void boksol_note_missing_site();
++
++namespace {
++Tier3Stats stats{};
++void dispatch(uint32_t pc, bool single) {
++    if (boksol_static_run(single)) return;
++    boksol_note_missing_site();
++    const unsigned cpu = unsigned(g_nds_active);
++    const unsigned thumb = unsigned((g_cpu.cpsr & CPSR_T_BIT) != 0);
++    if (std::getenv("BOKSOL_DS_SYNC_ROOM") && std::getenv("BOKSOL_TEST_DS_ROUND_AUDIT")) {
++#ifdef _WIN32
++        const int pid = _getpid();
++#else
++        const int pid = getpid();
++#endif
++        char path[64]{};
++        std::snprintf(path, sizeof(path), "qa-aot-miss-%d.log", pid);
++        if (FILE* f = std::fopen(path, "a")) {
++            std::fprintf(f, "cpu=%u pc=%08X thumb=%u single=%u\n", cpu, pc, thumb, unsigned(single));
++            std::fclose(f);
++        }
++    }
++    std::fprintf(stderr, "Boksol uncompiled CPU=%u pc=%08X thumb=%u\n", cpu, pc, thumb);
++    std::fflush(stderr);
++    nds_halt("Boksol static-only dispatch miss");
++}
++}
++
++void tier3_run(uint32_t pc) { dispatch(pc, false); }
++void tier3_step_one(uint32_t pc) { dispatch(pc, true); }
++void tier3_note_clean_ram_reject() { ++stats.clean_ram_rejects[g_nds_active]; }
++Tier3Stats tier3_stats() { return stats; }
++void tier3_reset() { stats = {}; }
++// No interpreter events or interpreter PC samples exist in this build.
++bool tier3_canonical_state_enabled() { return false; }
++uint32_t tier3_debug_trace_copy(Tier3TraceEvent*, uint32_t) { return 0; }
++uint32_t tier3_coverage_copy(Tier3CoverageEntry*, uint32_t) { return 0; }
++void nds_boksol_start_arm7_pc_sample() {}
++bool nds_boksol_write_arm7_pc_sample(FILE*) { return false; }

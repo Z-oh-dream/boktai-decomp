@@ -1,0 +1,276 @@
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -81,4 +81,5 @@
+     // are little endian. The parent requests video/audio on visible frames.
+     BoksolAlkjRoom room(seat, seats);
++    bool direct_radio = false;
+     if (seats) {
+         std::array<uint8_t, 9> profile{};
+@@ -89,5 +90,5 @@
+             return 1;
+         }
+-        if (!nds_wifi_prepare_boksol_relay()) {
++        if (!nds_wifi_prepare_boksol_relay(direct_radio) || (direct_radio && !restored)) {
+             std::fprintf(stderr, "boksol: cannot register with the local wireless relay\n");
+             return 1;
+@@ -120,8 +121,20 @@
+     AlkjInputObserver observer(revival_seed);
+     const uint8_t magic[] = {'B','K','S','D','S','0',
+-        static_cast<uint8_t>(sync_room ? '3' : match_rounds ? 'M' : match_seeds ? 'S' : revival_seed ? 'R' :
++        static_cast<uint8_t>(direct_radio ? '4' : sync_room ? '3' : match_rounds ? 'M' : match_seeds ? 'S' : revival_seed ? 'R' :
+             observe_inputs ? 'T' : seats ? '2' : '1'),0};
+     if (!write(output, magic, sizeof(magic)) || !write(output, &kAudioHz, 1) ||
+         std::fflush(output) != 0) return 1;
++    if (direct_radio) {
++        std::array<uint8_t, 8> wire_ports{};
++        if (std::fread(wire_ports.data(), 2, seats, stdin) != seats) return 1;
++        std::array<uint16_t, 4> ports{};
++        for (unsigned i = 0; i < seats; ++i) ports[i] = get16(wire_ports.data() + i * 2);
++        if (!nds_wifi_set_boksol_direct_ports(ports.data(), seats)) {
++            std::fprintf(stderr, "boksol: invalid direct local wireless ports\n");
++            return 1;
++        }
++        constexpr uint8_t ready = 1;
++        if (!write(output, &ready, 1) || std::fflush(output) != 0) return 1;
++    }
+     std::array<int16_t, 2 * kAudioFrames> samples{};
+     for (;;) {
+--- a/runner/src/wifi_net.cpp
++++ b/runner/src/wifi_net.cpp
+@@ -746,11 +746,19 @@
+
+ class LocalMpTransport {
+ public:
++    ~LocalMpTransport() {
++#ifdef _WIN32
++        CloseSocket();
++#endif
++    }
++
+     void Configure(bool enabled, uint32_t instance, uint16_t base_port,
+                    uint16_t instance_count, uint16_t relay_port, uint32_t relay_token) {
+         instance_count_ = instance_count;
+         relay_port_ = relay_port;
+         relay_token_ = relay_token;
++        direct_radio_ = relay_port_ && instance_count_ >= 2 && instance_count_ <= 4 &&
++            std::getenv("BOKSOL_DS_SYNC_ROOM") && std::getenv("BOKSOL_DS_DIRECT_RADIO");
+         const uint32_t limit = instance_count_ ? instance_count_ : kMaxInstances;
+         enabled_ = enabled && limit <= kMaxInstances && instance < limit;
+         instance_ = instance;
+@@ -760,7 +768,16 @@
+     void Begin() {
+         if (!enabled_) return;
+ #ifdef _WIN32
+-        if (socket_ != INVALID_SOCKET) return;
++        if (socket_ != INVALID_SOCKET) {
++            if (!listening_) {
++                // The guest can power-cycle Wi-Fi between rounds. Retain the
++                // direct port for the room and discard datagrams queued offline.
++                DrainSocket(false);
++                listening_ = true;
++                g_savestate_network_guard.SetLocalMpListening(true);
++            }
++            return;
++        }
+
+         socket_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+         if (socket_ == INVALID_SOCKET) {
+@@ -802,9 +819,14 @@
+             std::vector<uint8_t> hello{'B', 'K', 'S', '1',
+                 static_cast<uint8_t>(instance_ + 1), static_cast<uint8_t>(instance_count_)};
+             WriteLe32(&hello, relay_token_);
+-            if (::connect(socket_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+-                ::send(socket_, reinterpret_cast<const char*>(hello.data()),
+-                       static_cast<int>(hello.size()), 0) == SOCKET_ERROR) {
++            const auto* address = reinterpret_cast<const sockaddr*>(&addr);
++            const auto* bytes = reinterpret_cast<const char*>(hello.data());
++            const int size = static_cast<int>(hello.size());
++            const bool registered = direct_radio_
++                ? ::sendto(socket_, bytes, size, 0, address, sizeof(addr)) == size
++                : ::connect(socket_, address, sizeof(addr)) != SOCKET_ERROR &&
++                    ::send(socket_, bytes, size, 0) == size;
++            if (!registered) {
+                 melonDS::Platform::Log(melonDS::Platform::Error,
+                     "[local_mp] cannot register with loopback relay: %d\n", WSAGetLastError());
+                 CloseSocket();
+@@ -815,6 +837,7 @@
+             "[local_mp] enabled instance=%u %s=%u\n",
+             static_cast<unsigned>(instance_), relay_port_ ? "relay" : "port",
+             static_cast<unsigned>(relay_port_ ? relay_port_ : local_port));
++        listening_ = true;
+         g_savestate_network_guard.SetLocalMpListening(true);
+ #else
+         melonDS::Platform::Log(melonDS::Platform::Warn,
+@@ -822,14 +845,35 @@
+ #endif
+     }
+
++    bool UsesDirectRadio() const { return direct_radio_; }
++
++    bool SetDirectRadioPorts(const uint16_t* ports, unsigned count) {
++#ifdef _WIN32
++        sockaddr_in address{};
++        int size = sizeof(address);
++        if (!direct_radio_ || !listening_ || count != instance_count_ ||
++            ::getsockname(socket_, reinterpret_cast<sockaddr*>(&address), &size) == SOCKET_ERROR ||
++            ntohs(address.sin_port) != ports[instance_]) return false;
++        for (unsigned i = 0; i < count; ++i)
++            if (!ports[i] || std::find(ports, ports + i, ports[i]) != ports + i) return false;
++        std::copy_n(ports, count, direct_ports_.begin());
++        return true;
++#else
++        (void)ports;
++        (void)count;
++        return false;
++#endif
++    }
++
+     void End() {
++        listening_ = false;
+         g_savestate_network_guard.SetLocalMpListening(false);
+         packet_queue_.Clear();
+         reply_queue_.Clear();
+         last_host_id_ = -1;
+         received_command_ = 0;
+ #ifdef _WIN32
+-        CloseSocket();
++        if (!direct_radio_) CloseSocket();
+ #endif
+     }
+
+@@ -1014,7 +1058,7 @@
+     // latency; the timeout only bites when the peer is genuinely absent.
+     bool WaitForData(std::chrono::steady_clock::time_point deadline) {
+ #ifdef _WIN32
+-        if (socket_ == INVALID_SOCKET) return false;
++        if (!listening_) return false;
+         const auto now = std::chrono::steady_clock::now();
+         if (now >= deadline) return false;
+         const auto remaining =
+@@ -1049,7 +1093,7 @@
+                     uint64_t timestamp) {
+         if (!enabled_) return 0;
+ #ifdef _WIN32
+-        if (socket_ == INVALID_SOCKET) return 0;
++        if (!listening_) return 0;
+         if (len < 0 || static_cast<size_t>(len) > kMaxFrameBytes) return 0;
+         if (len > 0 && !data) return 0;
+
+@@ -1063,11 +1107,12 @@
+                 .fetch_add(1, std::memory_order_relaxed);
+         }
+
++        const bool via_relay = relay_port_ && !direct_radio_;
+         std::vector<uint8_t> datagram;
+         datagram.reserve((instance_count_ ? kRoomHeaderBytes : kHeaderBytes) +
+-                         static_cast<size_t>(len) + (relay_port_ ? 1u : 0u));
++                         static_cast<size_t>(len) + (via_relay ? 1u : 0u));
+         // The private relay removes this destination byte before delivery.
+-        if (relay_port_) datagram.push_back(0);
++        if (via_relay) datagram.push_back(0);
+         WriteLe32(&datagram, instance_count_ ? kRoomMagic : kMagic);
+         WriteLe32(&datagram, instance_);
+         WriteLe32(&datagram, type);
+@@ -1096,12 +1141,14 @@
+             sockaddr_in target{};
+             target.sin_family = AF_INET;
+             target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+-            const auto target_port = relay_port_ ? relay_port_ : static_cast<uint16_t>(base_port_ + i);
++            const auto target_port = via_relay ? relay_port_ :
++                direct_radio_ ? direct_ports_[i] : static_cast<uint16_t>(base_port_ + i);
++            if (!target_port) continue;
+             target.sin_port = htons(target_port);
+-            if (relay_port_) datagram.front() = static_cast<uint8_t>(i + 1);
++            if (via_relay) datagram.front() = static_cast<uint8_t>(i + 1);
+             const auto* bytes = reinterpret_cast<const char*>(datagram.data());
+             const auto size = static_cast<int>(datagram.size());
+-            const int result = relay_port_ ? ::send(socket_, bytes, size, 0) :
++            const int result = via_relay ? ::send(socket_, bytes, size, 0) :
+                 ::sendto(socket_, bytes, size, 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+             if (result != SOCKET_ERROR) {
+                 sent = len;
+@@ -1123,15 +1170,16 @@
+ #endif
+     }
+
+-    void DrainSocket() {
++    void DrainSocket(bool accept_frames = true) {
+ #ifdef _WIN32
+-        if (!enabled_ || socket_ == INVALID_SOCKET) return;
++        if (socket_ == INVALID_SOCKET || (accept_frames && !listening_)) return;
++        const bool via_relay = relay_port_ && !direct_radio_;
+         for (;;) {
+             uint8_t datagram[kRoomHeaderBytes + kMaxFrameBytes];
+             sockaddr_in from{};
+             int from_len = sizeof(from);
+             auto* bytes = reinterpret_cast<char*>(datagram);
+-            const int got = relay_port_ ? ::recv(socket_, bytes, sizeof(datagram), 0) :
++            const int got = via_relay ? ::recv(socket_, bytes, sizeof(datagram), 0) :
+                 ::recvfrom(socket_, bytes, sizeof(datagram), 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+             if (got == SOCKET_ERROR) {
+                 const int err = WSAGetLastError();
+@@ -1141,6 +1189,7 @@
+                 }
+                 return;
+             }
++            if (!accept_frames) continue;
+             const uint32_t header_bytes = instance_count_ ? kRoomHeaderBytes : kHeaderBytes;
+             const uint32_t magic = instance_count_ ? kRoomMagic : kMagic;
+             if (got < static_cast<int>(header_bytes) || ReadLe32(datagram) != magic)
+@@ -1154,6 +1203,8 @@
+             if (frame.sender == instance_) continue;
+             const uint32_t limit = instance_count_ ? instance_count_ : kMaxInstances;
+             if (frame.sender >= limit) continue;
++            if (direct_radio_ && (from.sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
++                ntohs(from.sin_port) != direct_ports_[frame.sender])) continue;
+             if (len > kMaxFrameBytes) continue;
+             if (header_bytes + len != static_cast<uint32_t>(got)) continue;
+             if (instance_count_) frame.command = ReadLe32(datagram + kHeaderBytes);
+@@ -1179,6 +1230,8 @@
+             else
+                 packet_queue_.TryPush(std::move(frame));
+         }
++#else
++        (void)accept_frames;
+ #endif
+     }
+
+@@ -1191,6 +1244,9 @@
+ #endif
+
+     bool enabled_ = false;
++    bool listening_ = false;
++    bool direct_radio_ = false;
++    std::array<uint16_t, kMaxInstances> direct_ports_{};
+     uint32_t instance_ = 0;
+     uint16_t base_port_ = 26710;
+     uint16_t instance_count_ = 0;
+@@ -2214,10 +2270,15 @@
+     return true;
+ }
+
+-bool nds_wifi_prepare_boksol_relay() {
++bool nds_wifi_prepare_boksol_relay(bool& direct_radio) {
+     if (!g_bridge || !g_network_config.local_wireless_relay_port) return false;
+     g_bridge->local_mp.Begin();
++    direct_radio = g_bridge->local_mp.UsesDirectRadio();
+     return g_savestate_network_guard.Evaluate().local_mp_listening;
++}
++
++bool nds_wifi_set_boksol_direct_ports(const uint16_t* ports, unsigned count) {
++    return g_bridge && g_bridge->local_mp.SetDirectRadioPorts(ports, count);
+ }
+
+ void nds_wifi3d_detach() {
+--- a/runner/src/wifi_net.h
++++ b/runner/src/wifi_net.h
+@@ -218,7 +218,8 @@
+
+ // False if no bridge is attached yet. Read-only; never advances execution.
+ bool nds_wifi_local_mp_stats(NdsLocalMpStats* out);
+-bool nds_wifi_prepare_boksol_relay();
++bool nds_wifi_prepare_boksol_relay(bool& direct_radio);
++bool nds_wifi_set_boksol_direct_ports(const uint16_t* ports, unsigned count);
+
+ // ── Process-wide Winsock lifecycle (Windows only) ───────────────────────
+ // MUST be called exactly once, successfully, before ANY Winsock API call

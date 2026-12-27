@@ -1,0 +1,89 @@
+--- a/runner/src/main.cpp
++++ b/runner/src/main.cpp
+@@ -2091,6 +2091,8 @@
+                            cli_live_overlay_cache.c_str(),
+                            rom_sha1.c_str());
+     live_overlay_set_transfer_trace(cli_live_overlay_transfer_trace);
++    if (boksol_pipe && coverage_manifest_disabled && !cli_live_overlay_enable)
++        g_coverage_capture_enabled = false;
+     mph_mouse_aim_policy =
+         rom_sha1 == "90164d1ac127ee5f9815ea4ae7de798c7b5fc629" &&
+         frontend_options.relative_mouse_touch;
+--- a/runner/src/coverage_manifest.cpp
++++ b/runner/src/coverage_manifest.cpp
+@@ -17,6 +17,7 @@
+ #include "tier3.h"
+ #include "../../recompiler/support/sha1.h"
+ 
++bool g_coverage_capture_enabled = true;
+ uint64_t g_coverage_write_epoch = 0u;
+ CoverageExecCache g_coverage_exec_cache[2];
+ 
+--- a/runner/src/coverage_manifest.h
++++ b/runner/src/coverage_manifest.h
+@@ -66,6 +66,9 @@
+ #pragma once
+ 
+ #include <cstdint>
++
++// Pipe sessions that request no manifest and use no live compiler skip collection.
++extern bool g_coverage_capture_enabled;
+ 
+ // Bumped by runtime_note_code_write() on every guest RAM write. A change means
+ // "some page somewhere may have been rewritten", which is the cue to re-check
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -273,6 +273,7 @@
+     // filing below: commissioning the compiler for a page whose shard is
+     // already sitting in the cache, unactivated, is what kept a fresh install
+     // recompiling the same pages run after run.
++    const bool capture_coverage = g_coverage_capture_enabled;
+     const bool entry_thumb = (g_cpu.cpsr & CPSR_T_BIT) != 0u;
+     const uint32_t entry_pc = g_cpu.R[15] & ~1u;
+     const bool entry_dormant =
+@@ -290,7 +291,7 @@
+     // re-runs when the dispatch epoch bumps or a guest write moves one of the
+     // validation's backing page generations, which is exactly the
+     // per-(cpu, page, generation) amortization this needs.
+-    if (nds_tier3_file_decision(entry_dormant,
++    if (capture_coverage && nds_tier3_file_decision(entry_dormant,
+                                 nds_has_bank(entry_pc, entry_thumb ? 1 : 0) !=
+                                     0) == NdsTier3FileDecision::File) {
+         coverage_note(g_cpu.R[15], entry_thumb, TIER3_COVERAGE_ROOT,
+@@ -442,7 +443,7 @@
+         // at coverage_note, because straight-line execution that falls through
+         // into the next page produces no coverage entry of its own and would
+         // leave holes in the captured runs.
+-        coverage_note_exec(g_nds_active == NDS_ARM7 ? 1 : 0, pc);
++        if (capture_coverage) coverage_note_exec(cpu_index, pc);
+         live_overlay_note_tier3(g_nds_active, pc);
+         // Current-PC fetch correction.  For a taken branch melonDS JumpTo
+         // replaces the source fetch with the target pipeline refill, so this
+@@ -546,11 +547,13 @@
+         // its push and eventually overflows the stack.
+         if (r == Interpreter::Result::Branched && in.is_call &&
+             in.op != armv4t::IrOp::BL_prefix) {
+-            pending_entry = true;
+-            pending_pc = ic.R[15];
+-            pending_thumb = ic.cpsr.t;
+-            pending_kind = TIER3_COVERAGE_CALL;
+-            pending_caller = pc;
++            if (capture_coverage) {
++                pending_entry = true;
++                pending_pc = ic.R[15];
++                pending_thumb = ic.cpsr.t;
++                pending_kind = TIER3_COVERAGE_CALL;
++                pending_caller = pc;
++            }
+             runtime_call_push_return(pc + (thumb ? 2u : 4u));
+         } else if (r == Interpreter::Result::Branched && !in.is_call) {
+             // A BX/LDM/POP return may interwork.  The call was pushed in the
+@@ -561,7 +564,7 @@
+             sync_out(ic);
+             const bool matched_return =
+                 runtime_call_should_return(ic.R[15] & ~1u) != 0;
+-            if (!matched_return && in.op != armv4t::IrOp::B) {
++            if (capture_coverage && !matched_return && in.op != armv4t::IrOp::B) {
+                 pending_entry = true;
+                 pending_pc = ic.R[15];
+                 pending_thumb = ic.cpsr.t;

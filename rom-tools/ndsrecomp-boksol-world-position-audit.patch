@@ -1,0 +1,36 @@
+--- a/runner/src/alkj-input-observer.h
++++ b/runner/src/alkj-input-observer.h
+@@ -16,3 +16,3 @@
+
+-    std::array<uint32_t, 22> sample(unsigned seats) {
++    std::array<uint32_t, 22> sample(unsigned seats, std::array<uint32_t, 4>* addresses = nullptr) {
+         const auto timer = pointer(AlkjRoundTime::clock_pointer, AlkjRoundTime::task_size);
+@@ -40,2 +40,3 @@
+             result[1] |= 1u << seat;
++            if (addresses) (*addresses)[seat] = actor;
+             const auto index = 2 + 5 * seat;
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -109,2 +109,3 @@
+     }
++    const bool audit_positions = audit && std::getenv("BOKSOL_TEST_DS_ACTOR_POSITIONS");
+     uint32_t audit_callback = 0, audit_remaining = 0, audit_round = 0, audit_outgoing = 0, audit_incoming = 0;
+@@ -230,3 +231,4 @@
+                     (remaining != audit_remaining || round != audit_round)) {
+-                    const auto observation = observer.sample(seats);
++                    std::array<uint32_t, 4> actor_addresses{};
++                    const auto observation = observer.sample(seats, audit_positions ? &actor_addresses : nullptr);
+                     if (observation[1] == (1u << seats) - 1) {
+@@ -236,2 +238,12 @@
+                             std::fprintf(audit, "M\t%u\t%u\t%u\n", round, remaining, stage);
++                        }
++                        if (audit_positions) {
++                            std::fprintf(audit, "S\t%u\t%u", round, remaining);
++                            for (unsigned index = 0; index < seats; ++index) {
++                                const auto xy = audit_word(actor_addresses[index] + 0xa8);
++                                const auto z = audit_word(actor_addresses[index] + 0xac);
++                                std::fprintf(audit, "\t%d\t%d\t%d", static_cast<int16_t>(xy),
++                                    static_cast<int16_t>(xy >> 16), static_cast<int16_t>(z));
++                            }
++                            std::fputc('\n', audit);
+                         }

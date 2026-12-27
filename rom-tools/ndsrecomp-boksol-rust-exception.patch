@@ -1,0 +1,82 @@
+--- a/runner/CMakeLists.txt
++++ b/runner/CMakeLists.txt
+@@ -2007,6 +2007,6 @@
+         message(FATAL_ERROR "Rust clock requires a static AOT build and a clock object")
+     endif()
+     target_sources(nds_runner PRIVATE "${BOKSOL_DS_CLOCK_OBJECT}")
+-    set_property(SOURCE src/scheduler.cpp src/boksol_pipe.cpp src/wifi_net.cpp src/io.cpp
++    set_property(SOURCE src/scheduler.cpp src/boksol_pipe.cpp src/wifi_net.cpp src/io.cpp src/runtime_arm.cpp
+         APPEND PROPERTY COMPILE_DEFINITIONS BOKSOL_DS_RUST_CLOCK=1)
+ endif()
+--- a/runner/src/runtime_arm.cpp
++++ b/runner/src/runtime_arm.cpp
+@@ -2397,6 +2397,28 @@
+ }
+
+ // ── PSR transfer + banking (verbatim) ───────────────────────────────────
++#ifdef BOKSOL_DS_RUST_CLOCK
++#include <cstddef>
++static_assert(sizeof(ArmCpuState) == 180 && alignof(ArmCpuState) == 4 &&
++    offsetof(ArmCpuState, cpsr) == 64 && offsetof(ArmCpuState, banked_sp) == 68 &&
++    offsetof(ArmCpuState, banked_lr) == 92 && offsetof(ArmCpuState, banked_spsr) == 116 &&
++    offsetof(ArmCpuState, r8_12_user) == 140 && offsetof(ArmCpuState, r8_12_fiq) == 160);
++extern "C" {
++uint32_t boksol_ds_user_reg(ArmCpuState*, uint32_t, uint32_t, uint32_t);
++uint32_t boksol_ds_spsr(const ArmCpuState*);
++void boksol_ds_msr(ArmCpuState*, uint32_t, uint32_t, uint32_t);
++void boksol_ds_enter(ArmCpuState*, uint32_t, uint32_t, uint32_t);
++void boksol_ds_restore(ArmCpuState*, uint32_t, uint32_t);
++uint32_t runtime_read_user_reg(uint32_t reg) { return boksol_ds_user_reg(&g_cpu, reg, 0, 0); }
++void runtime_write_user_reg(uint32_t reg, uint32_t v) { boksol_ds_user_reg(&g_cpu, reg, 1, v); }
++uint32_t runtime_mrs_cpsr(void) { return g_cpu.cpsr; }
++uint32_t runtime_mrs_spsr(void) { return boksol_ds_spsr(&g_cpu); }
++void runtime_msr_cpsr(uint32_t v, uint32_t mask) { boksol_ds_msr(&g_cpu, 0, v, mask); }
++void runtime_msr_spsr(uint32_t v, uint32_t mask) { boksol_ds_msr(&g_cpu, 1, v, mask); }
++void runtime_exception_return(uint32_t pc) { boksol_ds_restore(&g_cpu, 1, pc); }
++void runtime_restore_cpsr_from_spsr(void) { boksol_ds_restore(&g_cpu, 0, 0); }
++}
++#else
+ namespace {
+ unsigned mode_to_bank(uint32_t mode) {
+     switch (mode & 0x1Fu) {
+@@ -2466,17 +2488,22 @@
+     unsigned ob = mode_to_bank(oc); uint32_t spsr = g_cpu.banked_spsr[ob];
+     bank_out(ob, oc); g_cpu.cpsr = spsr; bank_in(mode_to_bank(spsr), spsr);
+ }
++#endif
+
+ // ── SWI / IRQ (per-CPU exception base) ──────────────────────────────────
+ static void enter_swi_vector(uint32_t swi_imm) {
+     uint32_t ret = g_cpu.R[15], saved = g_cpu.cpsr;
+     runtime_trace_event(RUNTIME_TRACE_SWI, ret, swi_imm, saved, 0);
++#ifdef BOKSOL_DS_RUST_CLOCK
++    boksol_ds_enter(&g_cpu, 0, g_ctx[g_nds_active].exc_base, ret);
++#else
+     uint32_t nc = (saved & ~(0x1Fu | CPSR_T_BIT)) | 0x13u | CPSR_I_BIT;
+     unsigned ob = mode_to_bank(saved), nb = mode_to_bank(nc);
+     if (ob != nb) { bank_out(ob, saved); bank_in(nb, nc); }
+     g_cpu.cpsr = nc; g_cpu.banked_spsr[nb] = saved; g_cpu.R[14] = ret;
+     uint32_t base = g_ctx[g_nds_active].exc_base;
+     g_cpu.R[15] = base + 0x08u;
++#endif
+ }
+
+ extern "C" void runtime_swi(uint32_t swi_imm) {
+@@ -2505,12 +2532,17 @@
+     // melonDS ARM::TriggerIRQ clears CPSR[7:0] then installs 0xD2: IRQ mode,
+     // ARM state, with both IRQ and FIQ masked.  Preserving the old F bit makes
+     // the BIOS IRQ prologue observably diverge on its first exception.
++#ifdef BOKSOL_DS_RUST_CLOCK
++    const uint32_t base = g_ctx[g_nds_active].exc_base;
++    boksol_ds_enter(&g_cpu, 1, base, return_address);
++#else
+     uint32_t nc = (saved & ~0xFFu) | 0xD2u;
+     unsigned ob = mode_to_bank(saved), nb = mode_to_bank(nc);
+     if (ob != nb) { bank_out(ob, saved); bank_in(nb, nc); }
+     g_cpu.cpsr = nc; g_cpu.banked_spsr[nb] = saved; g_cpu.R[14] = return_address + 4u;
+     uint32_t base = g_ctx[g_nds_active].exc_base;
+     g_cpu.R[15] = base + 0x18u;
++#endif
+     const uint32_t refill = g_nds_active == NDS_ARM9
+         ? arm9_refill_cycles(base + 0x18u)
+         : arm7_refill_cycles(base + 0x18u);

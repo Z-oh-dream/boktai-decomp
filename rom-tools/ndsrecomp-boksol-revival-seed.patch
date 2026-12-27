@@ -1,0 +1,139 @@
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -71,9 +71,10 @@
+         }
+     }
+     const bool observe_inputs = seats && std::getenv("BOKSOL_DS_INPUT_OBSERVER");
+-    AlkjInputObserver observer;
++    const bool revival_seed = observe_inputs && std::getenv("BOKSOL_DS_REVIVAL_SEED");
++    AlkjInputObserver observer(revival_seed);
+     const uint8_t magic[] = {'B','K','S','D','S','0',
+-        static_cast<uint8_t>(observe_inputs ? 'T' : seats ? '2' : '1'),0};
++        static_cast<uint8_t>(revival_seed ? 'R' : observe_inputs ? 'T' : seats ? '2' : '1'),0};
+     if (!write(output, magic, sizeof(magic)) || !write(output, &kAudioHz, 1) ||
+         std::fflush(output) != 0) return 1;
+     std::array<int16_t, 2 * kAudioFrames> samples{};
+@@ -89,6 +90,11 @@
+         if (frames > 120 || keys > 0xfff || (touch && (x >= 256 || y >= 192)) ||
+             present > 1 || gate > (restored ? 2 : 0) || ((present || seats) && frames > 1)) return 1;
+         if (frames == 0) return 0;
++        if (revival_seed) {
++            uint32_t seed[2]{};
++            if (std::fread(seed, sizeof(uint32_t), 2, stdin) != 2 || seed[0] > 1) return 1;
++            nds_boksol_set_revival_seed(seed[0] != 0, seed[1]);
++        }
+         if (seats) room.advance(gate);
+         nds_set_key_mask(0xfffu ^ keys);
+         nds_set_touch(touch ? x : 0, touch ? y : 0, touch);
+@@ -114,6 +120,7 @@
+             if (observe_inputs) {
+                 const auto observation = observer.sample(seats);
+                 if (!write(output, observation.data(), observation.size())) return 1;
++                if (revival_seed && !write(output, nds_boksol_revival_seed_report(), 4)) return 1;
+             }
+         }
+         if (present &&
+--- a/runner/src/alkj-input-observer.h
++++ b/runner/src/alkj-input-observer.h
+@@ -6,13 +6,22 @@
+ #include "alkj-round-time.h"
+ #include "runtime_arm.h"
+ 
++void nds_boksol_watch_revival_seed(uint32_t actor);
++void nds_boksol_set_revival_seed(bool received, uint32_t seed);
++const uint32_t* nds_boksol_revival_seed_report();
++
+ class AlkjInputObserver {
+ public:
++    explicit AlkjInputObserver(bool revival_seed = false) : revival_seed_(revival_seed) {}
++
+     std::array<uint32_t, 22> sample(unsigned seats) {
+         const auto timer = pointer(AlkjRoundTime::clock_pointer, AlkjRoundTime::task_size);
+         const auto battle = pointer(0x020a65a0, 0xd9c);
+         if (!timer || !battle || seats > actors_.size() ||
+-            read(timer + AlkjRoundTime::callback_offset, 4) != 0x020fc7e8) return {};
++            read(timer + AlkjRoundTime::callback_offset, 4) != 0x020fc7e8) {
++            watch_revival(false);
++            return {};
++        }
+         std::array<uint32_t, 22> result{};
+         result[0] = read(timer + AlkjRoundTime::remaining_offset, 4);
+         if (found_ != (1u << seats) - 1) find_actors(seats);
+@@ -36,12 +45,31 @@
+             result[index + 3] = read(actor + 0x428 + 48 * bank, 2);
+             result[index + 4] = read(actor + 0x24, 2);
+         }
++        if (revival_seed_) {
++            if (!death_clock_ && (result[1] & 1u) && result[4] == 0)
++                death_clock_ = result[0];
++            // Follow the first host revival with the original instruction tracing enabled.
++            const auto elapsed = death_clock_ - result[0];
++            watch_revival(elapsed >= 136 && elapsed <= 156);
++        }
+         return result;
+     }
+ 
+ private:
+     std::array<uint32_t, 4> actors_{};
+     unsigned found_ = 0;
++    const bool revival_seed_;
++    uint32_t death_clock_ = 0;
++    bool tracing_revival_ = false;
++    uint32_t previous_trace_ = 0;
++
++    void watch_revival(bool enable) {
++        if (enable == tracing_revival_) return;
++        tracing_revival_ = enable;
++        nds_boksol_watch_revival_seed(enable ? actors_[0] : 0);
++        if (enable) previous_trace_ = g_runtime_deep_trace;
++        runtime_set_deep_trace(enable ? 1u : previous_trace_);
++    }
+ 
+     void find_actors(unsigned seats) {
+         for (uint32_t address = 0x02200000; address < 0x023ffff8; address += 4) {
+--- a/runner/src/bus.cpp
++++ b/runner/src/bus.cpp
+@@ -908,6 +908,27 @@
+ 
+ // â”€â”€ C ABI: the generated banks call these â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+ 
++namespace {
++uint32_t boksol_revival_actor = 0;
++uint32_t boksol_received_seed = 0;
++bool boksol_has_seed = false;
++uint32_t boksol_seed_report[4]{};
++}
++
++void nds_boksol_watch_revival_seed(uint32_t actor) {
++    boksol_revival_actor = actor;
++}
++
++void nds_boksol_set_revival_seed(bool received, uint32_t seed) {
++    boksol_has_seed = received;
++    boksol_received_seed = seed;
++    for (auto& word : boksol_seed_report) word = 0;
++}
++
++const uint32_t* nds_boksol_revival_seed_report() {
++    return boksol_seed_report;
++}
++
+ extern "C" uint32_t bus_read_u32_slow(uint32_t addr) {
+     // Guest memory SLOW path: the inline B3 window in runtime_arm.h missed
+     // (or deep trace forced it here). Independently gated, NOT on the
+@@ -924,6 +945,15 @@
+         v = nds_wifi_read(addr, 4, (nds_powercontrol7() & 2u) != 0u);
+     else if (is_io(addr)) v = io_read(addr, 4);
+     else { unmapped(addr, false, 4, 0); v = 0; }
++    // In ALKJ only, use the seed consumed by the corresponding original revival.
++    if (boksol_revival_actor && addr == 0x02059c10 && g_nds_active == NDS_ARM9 &&
++        g_cpu.R[15] == 0x020e33cc && g_cpu.R[6] == boksol_revival_actor) {
++        boksol_seed_report[0] = 1;
++        boksol_seed_report[1] = v;
++        if (boksol_has_seed) v = boksol_received_seed;
++        boksol_seed_report[2] = v;
++        boksol_seed_report[3] = boksol_has_seed ? 1u : 0u;
++    }
+     ring_push(0, 4, addr, v);
+     return v;
+ }

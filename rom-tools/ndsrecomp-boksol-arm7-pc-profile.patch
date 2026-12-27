@@ -1,0 +1,82 @@
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -47,6 +47,10 @@
+ uint32_t g_trace_count = 0;
+ uint64_t g_trace_seq = 0;
+ Tier3Stats g_stats{};
++constexpr uint32_t kBoksolArm7SampleStride = 1021;
++bool g_boksol_arm7_sample = false;
++uint32_t g_boksol_arm7_stride = kBoksolArm7SampleStride;
++std::unordered_map<uint32_t, uint32_t> g_boksol_arm7_pcs;
+ std::vector<Tier3CoverageEntry> g_coverage;
+ std::unordered_map<uint64_t, uint32_t> g_coverage_index;
+
+@@ -438,6 +442,10 @@
+         // recompiled-bank runtime_insn_fp hook: one bump per interpreted guest
+         // instruction, counted as it begins (committed to execute).
+         ++g_stats.instructions[g_nds_active == NDS_ARM7 ? 1 : 0];
++        if (g_boksol_arm7_sample && cpu_index == 1 && --g_boksol_arm7_stride == 0) {
++            ++g_boksol_arm7_pcs[fetch_addr | uint32_t(thumb)];
++            g_boksol_arm7_stride = kBoksolArm7SampleStride;
++        }
+         nds_note_insn_retired(g_nds_active);
+         // beads-yjp.28: capture the code being interpreted, here rather than
+         // at coverage_note, because straight-line execution that falls through
+@@ -681,6 +689,20 @@
+ #endif
+     tier3_run_impl<CPUState>(pc, single_step);
+ }
++void nds_boksol_start_arm7_pc_sample() {
++    g_boksol_arm7_pcs.clear();
++    g_boksol_arm7_stride = kBoksolArm7SampleStride;
++    g_boksol_arm7_sample = true;
++}
++
++bool nds_boksol_write_arm7_pc_sample(FILE* output) {
++    g_boksol_arm7_sample = false;
++    for (const auto& [pc, hits] : g_boksol_arm7_pcs)
++        if (std::fprintf(output, "%08x\t%u\t%u\n", pc & ~1u, pc & 1u, hits) < 0)
++            return false;
++    return std::fflush(output) == 0;
++}
++
+ void tier3_run(uint32_t pc) { tier3_selected(pc, false); }
+ void tier3_step_one(uint32_t pc) { tier3_selected(pc, true); }
+
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -25,6 +25,9 @@
+ void nds_boksol_set_match_seeds(const uint32_t* pairs, bool include_round);
+ uint32_t nds_boksol_original_round();
+ const uint32_t* nds_boksol_match_seed_report();
++
++void nds_boksol_start_arm7_pc_sample();
++bool nds_boksol_write_arm7_pc_sample(FILE* output);
+
+ FILE* nds_boksol_open_output() {
+ #ifdef _WIN32
+@@ -111,6 +114,7 @@
+         cost.reset(std::fopen(filename, "w"));
+         if (!cost) return 1;
+     }
++    const bool sample_arm7_pc = cost && std::getenv("BOKSOL_TEST_DS_ARM7_PC");
+     unsigned next_cost_clock = 3540;
+     uint64_t scheduler_ns = 0;
+     AlkjInputObserver observer(revival_seed);
+@@ -181,6 +185,16 @@
+                         static_cast<unsigned long long>(wifi.recv_replies_wait_us + wifi.recv_host_wait_us),
+                         static_cast<unsigned long long>(wifi.recv_replies_timeouts + wifi.recv_host_timeouts),
+                         profile.c_str(), dispatch.c_str()) < 0 || std::fflush(cost.get()) != 0) return 1;
++                if (sample_arm7_pc) {
++                    if (next_cost_clock == 3540) {
++                        nds_boksol_start_arm7_pc_sample();
++                    } else {
++                        char filename[40]{};
++                        std::snprintf(filename, sizeof(filename), "qa-arm7-pcs-seat%u.tsv", seat);
++                        std::unique_ptr<FILE, decltype(&std::fclose)> pcs(std::fopen(filename, "w"), &std::fclose);
++                        if (!pcs || !nds_boksol_write_arm7_pc_sample(pcs.get())) return 1;
++                    }
++                }
+                 if (next_cost_clock == 3540) next_cost_clock = 2940;
+                 else cost.reset();
+             }

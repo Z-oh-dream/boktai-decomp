@@ -1,0 +1,72 @@
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -2,11 +2,14 @@
+ #include "boksol_pipe.h"
+ 
+ #include <array>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdlib>
++#include <memory>
+ 
+ #include "boksol_alkj.h"
+ #include "alkj-input-observer.h"
++#include "emu_profile.h"
+ #include "gpu2d.h"
+ #include "io.h"
+ #include "scheduler.h"
+@@ -101,6 +104,15 @@
+         if (!audit) return 1;
+     }
+     uint32_t audit_callback = 0, audit_remaining = 0, audit_round = 0, audit_outgoing = 0, audit_incoming = 0;
++    std::unique_ptr<FILE, decltype(&std::fclose)> cost(nullptr, &std::fclose);
++    if (sync_room && std::getenv("BOKSOL_TEST_DS_NATIVE_COST")) {
++        char filename[40]{};
++        std::snprintf(filename, sizeof(filename), "qa-native-cost-seat%u.tsv", seat);
++        cost.reset(std::fopen(filename, "w"));
++        if (!cost) return 1;
++    }
++    unsigned next_cost_clock = 3540;
++    uint64_t scheduler_ns = 0;
+     AlkjInputObserver observer(revival_seed);
+     const uint8_t magic[] = {'B','K','S','D','S','0',
+         static_cast<uint8_t>(sync_room ? '3' : match_rounds ? 'M' : match_seeds ? 'S' : revival_seed ? 'R' :
+@@ -136,12 +148,16 @@
+         nds_set_touch(touch ? x : 0, touch ? y : 0, touch);
+         const uint64_t start = nds_event_counts().vblank9;
+         uint32_t rounds = 0;
++        const auto entered = cost ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+         while (nds_event_counts().vblank9 - start < frames && rounds < 100000000u &&
+                !scheduler_cpu_terminal_halted(0) && !scheduler_cpu_terminal_halted(1)) {
+             scheduler_run_round();
+             ++rounds;
+         }
+         if (nds_event_counts().vblank9 - start != frames) return 1;
++        if (cost)
++            scheduler_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - entered).count());
+ 
+         const uint32_t frames_read = nds_spu_read_output(samples.data(), kAudioFrames);
+         if (!present) {
+@@ -153,6 +169,21 @@
+         if (seats) {
+             const auto state = room.status();
+             if (!write(output, state.data(), state.size())) return 1;
++            // The active clock payload includes the round number in the upper half.
++            if (cost && state[4] == 0x4b434c41u && state[3] == 3600 && state[2] == next_cost_clock) {
++                NdsLocalMpStats wifi{};
++                if (!nds_wifi_local_mp_stats(&wifi)) return 1;
++                const auto profile = nds_emu_profile_json();
++                const auto dispatch = nds_dispatch_timing_json();
++                if (std::fprintf(cost.get(), "%u\t%llu\t%llu\t%llu\t%llu\t%s\t%s\n", next_cost_clock,
++                        static_cast<unsigned long long>(nds_event_counts().vblank9),
++                        static_cast<unsigned long long>(scheduler_ns),
++                        static_cast<unsigned long long>(wifi.recv_replies_wait_us + wifi.recv_host_wait_us),
++                        static_cast<unsigned long long>(wifi.recv_replies_timeouts + wifi.recv_host_timeouts),
++                        profile.c_str(), dispatch.c_str()) < 0 || std::fflush(cost.get()) != 0) return 1;
++                if (next_cost_clock == 3540) next_cost_clock = 2940;
++                else cost.reset();
++            }
+             if (audit) {
+                 const auto time = audit_pointer(AlkjRoundTime::clock_pointer, AlkjRoundTime::task_size);
+                 const auto callback = time ? audit_word(time + AlkjRoundTime::callback_offset) : 0u;

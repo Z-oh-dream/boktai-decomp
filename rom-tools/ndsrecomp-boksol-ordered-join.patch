@@ -1,0 +1,34 @@
+--- a/runner/src/boksol_alkj.h
++++ b/runner/src/boksol_alkj.h
+@@ -15,7 +15,7 @@
+ public:
+     BoksolAlkjRoom(unsigned seat, unsigned seats) : seat_(seat), seats_(seats) {}
+ 
+-    bool configure(const std::array<uint8_t, 9>& profile, bool restored) {
++    bool configure(const std::array<uint8_t, 9>& profile, bool restored, bool ordered_join) {
+         if (seat_ < 1 || seat_ > seats_ || profile[0] > 1 || (profile[0] && !restored) ||
+             profile[1] > 1 || profile[5] > 1) return false;
+         rules_pending_ = profile[1] != 0;
+@@ -26,7 +26,8 @@
+             (loadout_pending_ && (loadout_[0] > 1 || loadout_[1] >= (loadout_[0] == 0 ? 5 : 3) ||
+                                  loadout_[2] >= 6))) return false;
+         automatic_ = profile[0] == 1;
+-        retry_at_ = 40 + 22 * (seat_ - 1);
++        // The local room scheduler admits guests in seat order.
++        retry_at_ = automatic_ && ordered_join && seat_ > 1 ? 0 : 40 + 22 * (seat_ - 1);
+         if (!restored) return true;
+         const auto battle = record(kBattle, 0xd9c);
+         return (!automatic_ || (loadout_pending_ && (seat_ != 1 || (rules_pending_ && rules_[2] < 3)))) &&
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -64,8 +64,9 @@
+     BoksolAlkjRoom room(seat, seats);
+     if (seats) {
+         std::array<uint8_t, 9> profile{};
++        const bool ordered_join = restored && std::getenv("BOKSOL_DS_ORDERED_JOIN");
+         if (std::fread(profile.data(), 1, profile.size(), stdin) != profile.size() ||
+-            !room.configure(profile, restored)) {
++            !room.configure(profile, restored, ordered_join)) {
+             std::fprintf(stderr, "boksol: invalid ALKJ wireless profile or checkpoint\n");
+             return 1;
+         }

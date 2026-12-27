@@ -1,0 +1,115 @@
+--- a/runner/src/boksol_alkj.h
++++ b/runner/src/boksol_alkj.h
+@@ -103,2 +103,21 @@
+ 
++    uint32_t host_finish_word() const {
++        if (seat_ != 1) return 0;
++        const auto session = record(0x0211ac40, 0xc8);
++        // The original sender delivers the third match word to every local seat.
++        return session ? session + 0xa4 : 0;
++    }
++
++    bool send_early_finish() const {
++        const auto word = host_finish_word();
++        const auto timer = record(AlkjRoundTime::clock_pointer, AlkjRoundTime::task_size);
++        if (!word || !timer || read<uint32_t>(timer + AlkjRoundTime::callback_offset) != 0x020fc7e8 ||
++            read<uint32_t>(timer + AlkjRoundTime::remaining_offset) < 2) return false;
++        const auto previous = g_nds_active;
++        g_nds_active = NDS_ARM9;
++        bus_write_u32_slow(word, read<uint32_t>(word) | kEarlyFinish);
++        g_nds_active = previous;
++        return true;
++    }
++
+     std::array<uint32_t, 7> status() {
+@@ -157,2 +176,3 @@
+     AlkjRoundTime round_time_;
++    static constexpr uint32_t kEarlyFinish = 4;
+ 
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -24,2 +24,4 @@
+ void nds_boksol_watch_match_seeds(bool enable);
++void nds_boksol_watch_early_finish(uint32_t outgoing_word);
++uint32_t nds_boksol_early_finish_report();
+ void nds_boksol_set_match_seeds(const uint32_t* pairs, bool include_round);
+@@ -97,2 +99,3 @@
+     const bool sync_room = restored && seats && std::getenv("BOKSOL_DS_SYNC_ROOM");
++    const bool share_early_finish = sync_room && std::getenv("BOKSOL_DS_EARLY_FINISH");
+     const bool observe_inputs = !sync_room && seats && std::getenv("BOKSOL_DS_INPUT_OBSERVER");
+@@ -146,3 +149,5 @@
+         const uint16_t present = get16(request + 8);
+-        const uint16_t gate = get16(request + 10);
++        const uint16_t gate = request[10];
++        const uint8_t early_finish = request[11];
++        if (early_finish > (share_early_finish ? 1 : 0)) return 1;
+         const bool touch = x != 0xffff || y != 0xffff;
+@@ -162,2 +167,4 @@
+         }
++        if (share_early_finish) nds_boksol_watch_early_finish(room.host_finish_word());
++        if (early_finish && !room.send_early_finish()) return 1;
+         if (seats) room.advance(gate, match_rounds);
+@@ -186,3 +193,5 @@
+         if (seats) {
+-            const auto state = room.status();
++            auto state = room.status();
++            if (share_early_finish && state[1] == 0)
++                state[5] = nds_boksol_early_finish_report();
+             if (!write(output, state.data(), state.size())) return 1;
+--- a/runner/src/main.cpp
++++ b/runner/src/main.cpp
+@@ -366,2 +366,6 @@
+         std::puts("BKSDS03");
++        return 0;
++    }
++    if (argc == 2 && std::strcmp(argv[1], "--boksol-early-finish-version") == 0) {
++        std::puts("1");
+         return 0;
+--- a/runner/src/bus.cpp
++++ b/runner/src/bus.cpp
+@@ -997,2 +997,3 @@
+ uint32_t boksol_match_seeds[9]{};
++uint32_t boksol_early_finish_stamp = 0;
+ 
+@@ -1039,2 +1040,23 @@
+     return boksol_match_seeds;
++}
++
++extern "C" {
++uint32_t g_nds_boksol_finish_word = 0;
++}
++
++void nds_boksol_watch_early_finish(uint32_t outgoing_word) {
++    g_nds_boksol_finish_word = outgoing_word;
++    boksol_early_finish_stamp = 0;
++}
++
++uint32_t nds_boksol_early_finish_report() {
++    return boksol_early_finish_stamp;
++}
++
++extern "C" void nds_boksol_capture_early_finish() {
++    if (g_nds_active != NDS_ARM9 || boksol_early_finish_stamp) return;
++    const auto clock = original_round_clock();
++    if (clock < 2 || clock > 10800) return;
++    const auto round = nds_boksol_original_round();
++    if (round < 5) boksol_early_finish_stamp = (round << 16) | clock;
+ }
+@@ -1066,2 +1088,4 @@
+     if (addr == 0x02059c10u) val = nds_boksol_seed_write(val);
++    if ((val & 4u) && addr == g_nds_boksol_finish_word && addr != 0)
++        nds_boksol_capture_early_finish();
+     ring_push(1, 4, addr, val);
+--- a/recompiler/armv4t/runtime_arm.h
++++ b/recompiler/armv4t/runtime_arm.h
+@@ -218,2 +218,4 @@
+ uint32_t nds_boksol_seed_write(uint32_t value);
++extern uint32_t g_nds_boksol_finish_word;
++void nds_boksol_capture_early_finish();
+ #endif
+@@ -365,2 +367,5 @@
+             if (addr == 0x02059c10u) val = nds_boksol_seed_write(val);
++            // A radio callback can clear the outgoing flag in the same VBlank.
++            if ((val & 4u) && addr == g_nds_boksol_finish_word && addr != 0)
++                nds_boksol_capture_early_finish();
+ #endif

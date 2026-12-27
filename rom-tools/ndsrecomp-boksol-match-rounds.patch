@@ -1,0 +1,114 @@
+--- a/runner/src/boksol_alkj.h
++++ b/runner/src/boksol_alkj.h
+@@ -38,7 +38,7 @@
+             read<uint32_t>(kWireless + 0x58) == 0 && read<uint16_t>(battle + 0xcbe) == 0;
+     }
+ 
+-    void advance(unsigned gate) {
++    void advance(unsigned gate, bool wait_for_round_seeds) {
+         if (!automatic_) {
+             if (rules_pending_ && rules_available())
+                 apply_options(0x02314a4e, rules_, rules_pending_);
+@@ -52,7 +52,8 @@
+         if (step_ == 3) {
+             // The original game creates a new equipment task between rounds.
+             const auto completed = read<uint16_t>(battle + 0xcbc);
+-            if ((phase == 0x31 || phase == 0x32) && completed > 0 && completed < read<uint16_t>(battle + 0xcc2))
++            if ((phase == 0x31 || phase == 0x32) && completed > 0 &&
++                completed < read<uint16_t>(battle + 0xcc2) && (!wait_for_round_seeds || gate >= 2))
+                 advance_loadout();
+             return;
+         }
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -19,7 +19,8 @@
+ #endif
+ 
+ void nds_boksol_watch_match_seeds(bool enable);
+-void nds_boksol_set_match_seeds(const uint32_t* pairs);
++void nds_boksol_set_match_seeds(const uint32_t* pairs, bool include_round);
++uint32_t nds_boksol_original_round();
+ const uint32_t* nds_boksol_match_seed_report();
+ 
+ FILE* nds_boksol_open_output() {
+@@ -76,9 +77,11 @@
+     const bool observe_inputs = seats && std::getenv("BOKSOL_DS_INPUT_OBSERVER");
+     const bool revival_seed = observe_inputs && std::getenv("BOKSOL_DS_REVIVAL_SEED");
+     const bool match_seeds = observe_inputs && !revival_seed && std::getenv("BOKSOL_DS_MATCH_SEEDS");
++    const bool match_rounds = match_seeds && std::getenv("BOKSOL_DS_MATCH_ROUNDS");
+     AlkjInputObserver observer(revival_seed);
+     const uint8_t magic[] = {'B','K','S','D','S','0',
+-        static_cast<uint8_t>(match_seeds ? 'S' : revival_seed ? 'R' : observe_inputs ? 'T' : seats ? '2' : '1'),0};
++        static_cast<uint8_t>(match_rounds ? 'M' : match_seeds ? 'S' : revival_seed ? 'R' :
++            observe_inputs ? 'T' : seats ? '2' : '1'),0};
+     if (!write(output, magic, sizeof(magic)) || !write(output, &kAudioHz, 1) ||
+         std::fflush(output) != 0) return 1;
+     std::array<int16_t, 2 * kAudioFrames> samples{};
+@@ -102,9 +105,9 @@
+         if (match_seeds) {
+             uint32_t seeds[8]{};
+             if (std::fread(seeds, sizeof(uint32_t), 8, stdin) != 8) return 1;
+-            nds_boksol_set_match_seeds(seeds);
++            nds_boksol_set_match_seeds(seeds, match_rounds);
+         }
+-        if (seats) room.advance(gate);
++        if (seats) room.advance(gate, match_rounds);
+         nds_set_key_mask(0xfffu ^ keys);
+         nds_set_touch(touch ? x : 0, touch ? y : 0, touch);
+         const uint64_t start = nds_event_counts().vblank9;
+@@ -132,6 +135,10 @@
+                 if (revival_seed && !write(output, nds_boksol_revival_seed_report(), 4)) return 1;
+                 if (match_seeds) {
+                     if (!write(output, nds_boksol_match_seed_report(), 9)) return 1;
++                    if (match_rounds) {
++                        const auto round = nds_boksol_original_round();
++                        if (!write(output, &round, 1)) return 1;
++                    }
+                     nds_boksol_watch_match_seeds(state[0] == 3 && state[1] == 0);
+                 }
+             }
+--- a/runner/src/bus.cpp
++++ b/runner/src/bus.cpp
+@@ -989,6 +989,7 @@
+ 
+ namespace {
+ bool boksol_watching_match_seeds = false;
++bool boksol_seed_rounds = false;
+ uint32_t boksol_previous_trace = 0;
+ uint32_t boksol_feed_seeds[8]{};
+ uint32_t boksol_match_seeds[9]{};
+@@ -1016,7 +1017,15 @@
+     runtime_set_deep_trace(enable ? 1u : boksol_previous_trace);
+ }
+ 
+-void nds_boksol_set_match_seeds(const uint32_t* pairs) {
++uint32_t nds_boksol_original_round() {
++    const auto battle = read_alkj_word(0x020a65a0);
++    if (battle < 0x02000000 || battle > 0x02400000 - 0xd9c) return UINT32_MAX;
++    const auto round = read_alkj_word(battle + 0xcbc) & 0xffffu;
++    return round <= 5 ? round : UINT32_MAX;
++}
++
++void nds_boksol_set_match_seeds(const uint32_t* pairs, bool include_round) {
++    boksol_seed_rounds = include_round;
+     std::memcpy(boksol_feed_seeds, pairs, sizeof(boksol_feed_seeds));
+     for (auto& word : boksol_match_seeds) word = 0;
+ }
+@@ -1031,12 +1040,14 @@
+     if (boksol_watching_match_seeds && addr == 0x02059c10 && g_nds_active == NDS_ARM9 &&
+         g_cpu.R[15] == 0x020c83f4) {
+         const auto clock = original_round_clock();
+-        if (clock && boksol_match_seeds[0]++ < 2) {
++        const auto round = boksol_seed_rounds ? nds_boksol_original_round() : 0;
++        if (clock && round < 5 && boksol_match_seeds[0]++ < 2) {
++            const auto key = (round << 16) | clock;
+             auto* sample = boksol_match_seeds + 1 + 4 * (boksol_match_seeds[0] - 1);
+-            sample[0] = clock;
++            sample[0] = key;
+             sample[1] = val;
+             for (unsigned i = 0; i < 8; i += 2) {
+-                if (boksol_feed_seeds[i] != clock) continue;
++                if (boksol_feed_seeds[i] != key) continue;
+                 val = boksol_feed_seeds[i + 1];
+                 sample[3] = 1;
+                 break;

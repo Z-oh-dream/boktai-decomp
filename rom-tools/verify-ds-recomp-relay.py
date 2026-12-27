@@ -21,26 +21,27 @@ BOOT = runpy.run_path(str(TOOLS / "verify-ds-recomp-boot.py"))
 
 
 @contextlib.contextmanager
-def start_process(command, log, env):
+def start_process(command, log, env, *, with_input=False):
     hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    encoding = "utf-8" if with_input else "utf-8-sig"
     with log.open("w", encoding="utf-8") as transcript, subprocess.Popen(
             command, env=env, creationflags=hidden, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            encoding="utf-8-sig", errors="replace") as process:
+            encoding=encoding, errors="replace") as process:
         lines = Queue()
 
         def capture():
             for line in process.stdout:
                 transcript.write(line)
                 transcript.flush()
-                lines.put(line.strip())
+                lines.put(line.strip().lstrip("\ufeff"))
             lines.put(None)
 
         reader = Thread(target=capture, daemon=True)
         reader.start()
 
-        def expect(prefix):
-            deadline = time.monotonic() + 65
+        def expect(prefix, timeout=65):
+            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 try:
                     line = lines.get(timeout=max(0, deadline - time.monotonic()))
@@ -53,10 +54,12 @@ def start_process(command, log, env):
             raise RuntimeError(f"Expected {prefix!r} from {command[0]}. Read {log}")
 
         try:
-            yield expect
+            yield (expect, process.stdin) if with_input else expect
         finally:
             if process.poll() is None:
                 process.terminate()
+            with contextlib.suppress(OSError):
+                process.stdin.close()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:

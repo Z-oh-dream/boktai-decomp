@@ -14,3 +14,10 @@ private-*/
 *.exe
 *.dll
 *.zip
+
+/private/
+*.ndsstate
+*.bkt
+*.bkd
+*.obj
+ds-sites*.jsonl

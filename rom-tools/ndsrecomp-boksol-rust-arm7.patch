@@ -1,0 +1,36 @@
+--- a/runner/CMakeLists.txt
++++ b/runner/CMakeLists.txt
+@@ -380,6 +380,15 @@
+     list(APPEND TITLE_GROUP_SHA1S ${NDS_TITLE_ROM_SHA1S})
+ endif()
+
++option(BOKSOL_RUST_ARM7 "Exclude legacy ALKJ ARM7 game banks" OFF)
++if(BOKSOL_RUST_ARM7)
++    if(NOT BOKSOL_DS_OBJECT OR NOT EXISTS "${BOKSOL_DS_OBJECT}" OR
++       NDS_ARM7_NATIVE OR NDS_OFFLINE_ARM7 OR NDS_PREBUILT_BANK_ARCHIVE OR
++       NOT NDS_TITLE_ROM_SHA1 STREQUAL "71df723aa30290c93f07f4587ca59093627915ae" OR
++       NOT NDS_TITLE_BANK_DIR OR NDS_TITLE_BANK_DIRS OR NDS_SM64DS_BANK_DIR)
++        message(FATAL_ERROR "Rust ARM7 requires an AOT object and one ALKJ source bank group without native ARM7")
++    endif()
++endif()
+ set(TITLE_BANK_BODIES)
+ set(TITLE_BANK_DISPATCH)
+ set(TITLE_BANK_SOURCES)
+@@ -433,6 +442,17 @@
+                 list(REMOVE_ITEM _group_dispatch "${_want}")
+             endforeach()
+             list(INSERT _group_dispatch 0 ${_ordered})
++        endif()
++        # Validate registration-order.txt before excluding ARM7 from both
++        # the archive and generated registry. Keep the separate FreeBIOS.
++        if(BOKSOL_RUST_ARM7)
++            list(FILTER _group_bodies EXCLUDE REGEX "/[^/]*_arm7_[^/]*$")
++            list(FILTER _group_dispatch EXCLUDE REGEX "/[^/]*_arm7_[^/]*$")
++            foreach(_src IN LISTS _group_bodies _group_dispatch)
++                if(NOT _src MATCHES "/alkj_arm9_[^/]*$")
++                    message(FATAL_ERROR "Unexpected ALKJ bank: ${_src}")
++                endif()
++            endforeach()
+         endif()
+         if(NOT _group_bodies OR NOT _group_dispatch)
+             message(FATAL_ERROR

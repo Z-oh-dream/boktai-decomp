@@ -1,0 +1,87 @@
+--- a/runner/CMakeLists.txt
++++ b/runner/CMakeLists.txt
+@@ -2007,6 +2007,6 @@
+         message(FATAL_ERROR "Rust clock requires a static AOT build and a clock object")
+     endif()
+     target_sources(nds_runner PRIVATE "${BOKSOL_DS_CLOCK_OBJECT}")
+-    set_property(SOURCE src/scheduler.cpp src/boksol_pipe.cpp src/wifi_net.cpp
++    set_property(SOURCE src/scheduler.cpp src/boksol_pipe.cpp src/wifi_net.cpp src/io.cpp
+         APPEND PROPERTY COMPILE_DEFINITIONS BOKSOL_DS_RUST_CLOCK=1)
+ endif()
+--- a/runner/src/io.cpp
++++ b/runner/src/io.cpp
+@@ -5,6 +5,7 @@
+
+ #include <algorithm>
+ #include <atomic>
++#include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+@@ -1658,6 +1659,13 @@
+ // Control: bits 0-1 prescaler (1/64/256/1024), bit 2 count-up (cascade),
+ // bit 6 IRQ-on-overflow, bit 7 enable. Driven from the global clock.
+ struct Timer { uint16_t reload, counter, ctrl; unsigned long long accum; };
++#ifdef BOKSOL_DS_RUST_CLOCK
++static_assert(sizeof(Timer) == 16 && alignof(Timer) == 8 &&
++              offsetof(Timer, counter) == 2 && offsetof(Timer, ctrl) == 4 &&
++              offsetof(Timer, accum) == 8);
++extern "C" uint64_t boksol_ds_timer_deadline(const Timer (*)[4], uint64_t);
++extern "C" uint64_t boksol_ds_timer_step(Timer*, uint64_t, uint64_t);
++#endif
+ Timer g_timer[2][4] = {};
+ unsigned long long g_timer_last[2] = {0, 0};
+ unsigned long long g_display_last = 0;
+@@ -2482,6 +2490,10 @@
+ }
+
+ uint64_t nds_next_timer_overflow_time() {
++#ifdef BOKSOL_DS_RUST_CLOCK
++    return std::min(nds_next_timer_overflow_time_for_cpu(0),
++                    nds_next_timer_overflow_time_for_cpu(1));
++#else
+     // Timers are catch-up-ticked rather than deadline-scheduled, so the idle
+     // fast-forward needs their next overflow as an explicit deadline. Only
+     // clock-driven timers own a timeline position; a count-up (cascade) timer
+@@ -2500,9 +2512,14 @@
+         }
+     }
+     return best;
++#endif
+ }
+
+ uint64_t nds_next_timer_overflow_time_for_cpu(int cpu) {
++#ifdef BOKSOL_DS_RUST_CLOCK
++    cpu &= 1;
++    return boksol_ds_timer_deadline(&g_timer[cpu], g_timer_last[cpu]);
++#else
+     cpu &= 1;
+     uint64_t best = UINT64_MAX;
+     for (int t = 0; t < 4; ++t) {
+@@ -2513,6 +2530,7 @@
+         best = std::min<uint64_t>(best, g_timer_last[cpu] + span * prescale - timer.accum);
+     }
+     return best;
++#endif
+ }
+
+ void nds_timer_debug_state(int cpu, NdsTimerDebugState out[4]) {
+@@ -3544,6 +3562,10 @@
+     unsigned long long carry = 0;  // overflows from timer N-1 (cascade)
+     for (int t = 0; t < 4; ++t) {
+         Timer& T = g_timer[cpu][t];
++#ifdef BOKSOL_DS_RUST_CLOCK
++            carry = boksol_ds_timer_step(&T, delta, carry);
++            if (!carry) continue;
++#else
+             if (!(T.ctrl & 0x80u)) { carry = 0; continue; }   // disabled
+             unsigned long long ticks;
+             if (T.ctrl & 0x4u) {                               // count-up
+@@ -3564,6 +3586,7 @@
+             unsigned long long extra = ticks / reload_span;
+             T.counter = static_cast<uint16_t>(T.reload + (ticks % reload_span));
+             carry = 1 + extra;                                 // overflows this round
++#endif
+             if (T.ctrl & 0x40u) {
+                 g_counts.timer_ovf += carry;
+                 nds_raise_irq(cpu, 1u << (3 + t));

@@ -1,0 +1,76 @@
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -53,6 +53,18 @@
+     return std::fwrite(data, sizeof(T), count, output) == count;
+ }
+ 
++uint32_t audit_word(uint32_t address) {
++    uint32_t value = 0;
++    for (unsigned i = 0; i < 4; ++i)
++        value |= static_cast<uint32_t>(bus_debug_read8(9, address + i)) << (i * 8);
++    return value;
++}
++
++uint32_t audit_pointer(uint32_t address, unsigned size) {
++    const auto candidate = audit_word(address);
++    return candidate >= 0x02000000 && candidate <= 0x02400000 - size ? candidate : 0;
++}
++
+ uint16_t get16(const uint8_t* p) {
+     return static_cast<uint16_t>(p[0] | (p[1] << 8));
+ }
+@@ -81,6 +93,14 @@
+     const bool match_seeds = observe_inputs && !revival_seed && std::getenv("BOKSOL_DS_MATCH_SEEDS");
+     const bool match_rounds = sync_room || (match_seeds && std::getenv("BOKSOL_DS_MATCH_ROUNDS"));
+     const bool seed_exchange = sync_room || match_seeds;
++    FILE* audit = nullptr;
++    if (sync_room && std::getenv("BOKSOL_TEST_DS_ROUND_AUDIT")) {
++        char filename[40]{};
++        std::snprintf(filename, sizeof(filename), "qa-match-seat%u.tsv", seat);
++        audit = std::fopen(filename, "w");
++        if (!audit) return 1;
++    }
++    uint32_t audit_callback = 0, audit_remaining = 0, audit_round = 0, audit_outgoing = 0, audit_incoming = 0;
+     AlkjInputObserver observer(revival_seed);
+     const uint8_t magic[] = {'B','K','S','D','S','0',
+         static_cast<uint8_t>(sync_room ? '3' : match_rounds ? 'M' : match_seeds ? 'S' : revival_seed ? 'R' :
+@@ -133,6 +153,39 @@
+         if (seats) {
+             const auto state = room.status();
+             if (!write(output, state.data(), state.size())) return 1;
++            if (audit) {
++                const auto time = audit_pointer(AlkjRoundTime::clock_pointer, AlkjRoundTime::task_size);
++                const auto callback = time ? audit_word(time + AlkjRoundTime::callback_offset) : 0u;
++                const auto remaining = time ? audit_word(time + AlkjRoundTime::remaining_offset) : 0u;
++                const auto radio = audit_pointer(0x0211ac40, 0xc8);
++                const auto outgoing = radio ? audit_word(radio + 0xa4) : 0u;
++                const auto incoming = radio ? audit_word(radio + 0x78) : 0u;
++                const auto round = nds_boksol_original_round();
++                if (callback != audit_callback || outgoing != audit_outgoing || incoming != audit_incoming) {
++                    std::fprintf(audit, "E\t%u\t%u\t%08x\t%08x\t%08x\n", round, remaining, callback, outgoing, incoming);
++                    audit_callback = callback;
++                    audit_outgoing = outgoing;
++                    audit_incoming = incoming;
++                    std::fflush(audit);
++                }
++                if (callback == 0x020fc7e8 && remaining % 6 == 0 &&
++                    (remaining != audit_remaining || round != audit_round)) {
++                    const auto observation = observer.sample(seats);
++                    if (observation[1] == (1u << seats) - 1) {
++                        const auto rules = audit_pointer(0x020a65a0, 0xcc8);
++                        if (rules && remaining + 60 == (audit_word(rules + 0xcc0) & 0xffff)) {
++                            const auto stage = audit_word(rules + 0xcc4) & 0xffff;
++                            std::fprintf(audit, "M\t%u\t%u\t%u\n", round, remaining, stage);
++                        }
++                        std::fprintf(audit, "P\t%u\t%u", round, remaining);
++                        for (unsigned i = 0; i < 5 * seats; ++i) std::fprintf(audit, "\t%u", observation[2 + i]);
++                        std::fputc('\n', audit);
++                        std::fflush(audit);
++                    }
++                    audit_remaining = remaining;
++                    audit_round = round;
++                }
++            }
+             if (observe_inputs) {
+                 const auto observation = observer.sample(seats);
+                 if (!write(output, observation.data(), observation.size())) return 1;

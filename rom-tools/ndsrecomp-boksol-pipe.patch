@@ -70,7 +70,8 @@
          // ring, mem_r/mem_w events, per-insn register images) in serve
 --- /dev/null
 +++ b/runner/src/boksol_pipe.h
-@@ -0,0 +1,6 @@
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: MPL-2.0
 +#pragma once
 +
 +#include <cstdio>
@@ -79,7 +80,8 @@
 +int nds_boksol_pipe_run(FILE* output);
 --- /dev/null
 +++ b/runner/src/boksol_pipe.cpp
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: MPL-2.0
 +// boksol's supervised headless frontend uses inherited anonymous process pipes.
 +#include "boksol_pipe.h"
 +

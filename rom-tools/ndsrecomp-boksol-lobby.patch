@@ -1,0 +1,483 @@
+--- a/runner/src/main.cpp
++++ b/runner/src/main.cpp
+@@ -47,6 +47,7 @@
+ #include "io.h"
+ #include "debug_server.h"
+ #include "boksol_pipe.h"
++#include "savestate.h"
+ #include "host_profile.h"
+ #include "guest_job_profile.h"
+ #include "diagnostics.h"
+@@ -66,6 +67,7 @@
+ #include "net/net_ring.h"
+ #include "net/net_capture.h"
+ #include "net/wfc_provider.h"
++#include "wifi.h"
+ #include "wifi_net.h"
+ #include "profile_report.h"
+ #include "sha1.h"
+@@ -356,7 +358,13 @@
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+-    const bool boksol_pipe = argc > 1 && std::strcmp(argv[1], "--boksol-pipe") == 0;
++    if (argc == 2 && std::strcmp(argv[1], "--boksol-room-version") == 0) {
++        std::puts("BKSDS02");
++        return 0;
++    }
++    const bool boksol_room = argc > 1 && std::strcmp(argv[1], "--boksol-pipe-room") == 0;
++    const bool boksol_pipe = boksol_room || (argc > 1 && std::strcmp(argv[1], "--boksol-pipe") == 0);
++    std::string boksol_start;
+     std::unique_ptr<FILE, decltype(&std::fclose)> boksol_output(
+         boksol_pipe ? nds_boksol_open_output() : nullptr, &std::fclose);
+     if (boksol_pipe && !boksol_output) return 2;
+@@ -507,7 +515,9 @@
+     int positional = 0;
+     for (int i = boksol_pipe ? 2 : 1; i < argc; ++i) {
+         std::string a = argv[i];
+-        if (a == "--serve") {
++        if (a == "--boksol-room-start" && boksol_room && i + 1 < argc && boksol_start.empty()) {
++            boksol_start = argv[++i];
++        } else if (a == "--serve") {
+             serve = true;
+         } else if (a == "--interactive") {
+             interactive = true;
+@@ -2547,7 +2557,24 @@
+ 
+     if (boksol_pipe) {
+         runtime_set_deep_trace(0);
+-        const int rc = nds_boksol_pipe_run(boksol_output.get());
++        const auto seats = resolved_network.local_wireless_instance_count;
++        if (boksol_room && (rom_sha1 != "71df723aa30290c93f07f4587ca59093627915ae" ||
++            !resolved_network.local_wireless_relay_port || seats < 2 || seats > 4)) {
++            std::fprintf(stderr, "boksol: wireless room requires ALKJ 1.0 and a 2..4 seat relay\n");
++            return 2;
++        }
++        if (!boksol_start.empty()) {
++            std::string error;
++            if (!nds_savestate_load_core(boksol_start, {execution_build_id, rom_sha1}, &error)) {
++                std::fprintf(stderr, "boksol: cannot restore wireless checkpoint: %s\n", error.c_str());
++                return 2;
++            }
++            // The pre-radio snapshot has no Wi-Fi device section. Propagate
++            // its restored ARM7 power register to the freshly created device.
++            nds_wifi_set_power_control((nds_powercontrol7() & 2u) != 0, scheduler_system_timestamp());
++        }
++        const int rc = nds_boksol_pipe_run(boksol_output.get(),
++            resolved_network.local_wireless_instance + 1, boksol_room ? seats : 0, !boksol_start.empty());
+         const bool save_ok = nds_io_flush_cartridge_save();
+         const bool firmware_ok = nds_io_flush_firmware_save();
+ #if defined(NDS_HAVE_COMPUTE_RENDERER)
+--- a/runner/src/boksol_pipe.h
++++ b/runner/src/boksol_pipe.h
+@@ -3,4 +3,4 @@
+ #include <cstdio>
+ 
+ FILE* nds_boksol_open_output();
+-int nds_boksol_pipe_run(FILE* output);
++int nds_boksol_pipe_run(FILE* output, unsigned seat, unsigned seats, bool restored);
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -4,10 +4,12 @@
+ #include <array>
+ #include <cstdint>
+ 
++#include "boksol_alkj.h"
+ #include "gpu2d.h"
+ #include "io.h"
+ #include "scheduler.h"
+ #include "spu.h"
++#include "wifi_net.h"
+ 
+ #ifdef _WIN32
+ #include <fcntl.h>
+@@ -49,10 +51,23 @@
+ }
+ }
+ 
+-int nds_boksol_pipe_run(FILE* output) {
++int nds_boksol_pipe_run(FILE* output, unsigned seat, unsigned seats, bool restored) {
+     // Windows runner wire format. Integers, XRGB8888 pixels and stereo PCM
+     // are little endian. The parent requests video/audio on visible frames.
+-    const uint8_t magic[] = {'B','K','S','D','S','0','1',0};
++    BoksolAlkjRoom room(seat, seats);
++    if (seats) {
++        std::array<uint8_t, 9> profile{};
++        if (std::fread(profile.data(), 1, profile.size(), stdin) != profile.size() ||
++            !room.configure(profile, restored)) {
++            std::fprintf(stderr, "boksol: invalid ALKJ wireless profile or checkpoint\n");
++            return 1;
++        }
++        if (!nds_wifi_prepare_boksol_relay()) {
++            std::fprintf(stderr, "boksol: cannot register with the local wireless relay\n");
++            return 1;
++        }
++    }
++    const uint8_t magic[] = {'B','K','S','D','S','0',static_cast<uint8_t>(seats ? '2' : '1'),0};
+     if (!write(output, magic, sizeof(magic)) || !write(output, &kAudioHz, 1) ||
+         std::fflush(output) != 0) return 1;
+     std::array<int16_t, 2 * kAudioFrames> samples{};
+@@ -63,10 +78,12 @@
+         const uint16_t frames = get16(request), keys = get16(request + 2);
+         const uint16_t x = get16(request + 4), y = get16(request + 6);
+         const uint16_t present = get16(request + 8);
++        const uint16_t gate = get16(request + 10);
+         const bool touch = x != 0xffff || y != 0xffff;
+         if (frames > 120 || keys > 0xfff || (touch && (x >= 256 || y >= 192)) ||
+-            present > 1 || get16(request + 10) != 0 || (present && frames != 1)) return 1;
++            present > 1 || gate > (restored ? 2 : 0) || ((present || seats) && frames > 1)) return 1;
+         if (frames == 0) return 0;
++        if (seats) room.advance(gate);
+         nds_set_key_mask(0xfffu ^ keys);
+         nds_set_touch(touch ? x : 0, touch ? y : 0, touch);
+         const uint64_t start = nds_event_counts().vblank9;
+@@ -85,6 +102,10 @@
+         const uint32_t reply[] = {frames, present ? 2 * kScreenPixels : 0u,
+                                   present ? frames_read : 0u};
+         if (!write(output, reply, std::size(reply))) return 1;
++        if (seats) {
++            const auto state = room.status();
++            if (!write(output, state.data(), state.size())) return 1;
++        }
+         if (present &&
+             (!write(output, nds_gpu2d_framebuffer(0), kScreenPixels) ||
+              !write(output, nds_gpu2d_framebuffer(1), kScreenPixels) ||
+--- /dev/null
++++ b/runner/src/boksol_alkj.h
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: MPL-2.0
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <type_traits>
++
++#include "alkj-round-time.h"
++#include "state.h"
++#include "runtime_arm.h"
++
++// Original ALKJ 1.0 wireless task records. The runner enters from a local
++// checkpoint, then lets the original wireless callbacks exchange each phase.
++class BoksolAlkjRoom {
++public:
++    BoksolAlkjRoom(unsigned seat, unsigned seats) : seat_(seat), seats_(seats) {}
++
++    bool configure(const std::array<uint8_t, 9>& profile, bool restored) {
++        if (seat_ < 1 || seat_ > seats_ || profile[0] > 1 || (profile[0] && !restored) ||
++            profile[1] > 1 || profile[5] > 1) return false;
++        rules_pending_ = profile[1] != 0;
++        rules_ = {profile[2], profile[3], profile[4]};
++        loadout_pending_ = profile[5] != 0;
++        loadout_ = {profile[6], profile[7], profile[8]};
++        if ((rules_pending_ && (seat_ != 1 || rules_[0] > 2 || rules_[1] > 2 || rules_[2] > 3)) ||
++            (loadout_pending_ && (loadout_[0] > 1 || loadout_[1] >= (loadout_[0] == 0 ? 5 : 3) ||
++                                 loadout_[2] >= 6))) return false;
++        automatic_ = profile[0] == 1;
++        retry_at_ = 40 + 22 * (seat_ - 1);
++        if (!restored) return true;
++        const auto battle = record(kBattle, 0xd9c);
++        return (!automatic_ || (loadout_pending_ && (seat_ != 1 || (rules_pending_ && rules_[2] < 3)))) &&
++            battle && record(kRadio, 0x40c) && read<uint32_t>(kWireless + 8) == 0x021006d0 &&
++            read<uint32_t>(battle + 0x0c) == 0x2e &&
++            read<uint32_t>(kWireless + 0x58) == 0 && read<uint16_t>(battle + 0xcbe) == 0;
++    }
++
++    void advance(unsigned gate) {
++        if (!automatic_) {
++            if (rules_pending_ && rules_available())
++                apply_options(0x02314a4e, rules_, rules_pending_);
++            if (loadout_pending_ && loadout_available()) apply_loadout();
++            return;
++        }
++        if (step_ != 3) ++frame_;
++        const uint32_t battle = record(kBattle, 0xd9c);
++        if (!battle) return;
++        const auto phase = read<uint32_t>(battle + 0x0c);
++        if (step_ == 3) {
++            // The original game creates a new equipment task between rounds.
++            const auto completed = read<uint16_t>(battle + 0xcbc);
++            if ((phase == 0x31 || phase == 0x32) && completed > 0 && completed < read<uint16_t>(battle + 0xcc2))
++                advance_loadout();
++            return;
++        }
++        const uint32_t radio = record(kRadio, 0x40c);
++        const auto flags = radio ? read<uint32_t>(radio + 0x28) : 0;
++        const auto joined = read<uint16_t>(battle + 0xcbe);
++        const unsigned full = (1u << seats_) - 1;
++        if (phase == 0x2e && radio && read<uint32_t>(kWireless + 8) == 0x021006d0 && !sealed_) {
++            const auto wireless = read<uint32_t>(kWireless + 0x58);
++            if (wireless == 0 && frame_ >= retry_at_) {
++                const auto advertised = read<uint32_t>(kWireless + 0x3c0) & 15;
++                if (seat_ == 1) {
++                    request_group(4, 2);
++                    retry_at_ = frame_ + 60;
++                } else if (advertised && !(advertised & (advertised - 1))) {
++                    unsigned group = 0;
++                    while ((1u << group) != advertised) ++group;
++                    request_group(group, 1);
++                    retry_at_ = frame_ + 60;
++                }
++            }
++            if (seat_ == 1) {
++                full_frames_ = wireless == 2 && joined == full ? full_frames_ + 1 : 0;
++                if (full_frames_ >= 22) {
++                    step_ = 1;
++                    if (gate >= 1) sealed_ = close_group(radio, flags);
++                }
++            } else if (wireless == 1 && (flags & 0x200)) {
++                step_ = 1;
++            }
++        }
++
++        if (seat_ == 1 && phase == 0x2e && read<uint32_t>(kRule + 8) == 0x02101314 && rules_available()) {
++            step_ = 2;
++            if (gate >= 2 && rules_pending_ && read<uint32_t>(kRule + 0x204) == 0) {
++                write<uint16_t>(battle + 0xcc0, (rules_[0] + 1) * 3600);
++                write<uint16_t>(battle + 0xcc2, rules_[1] * 2 + 1);
++                write<uint16_t>(battle + 0xcc4, rules_[2]);
++                write<uint16_t>(kRule + 0x1c4, 1);
++                write<uint32_t>(kRule + 0x1e8, read<uint32_t>(kRule + 0x1e8) | 0x80000);
++                rules_pending_ = false;
++            }
++        }
++        if (phase != 0x31) return;
++        if (seat_ != 1 && (flags & 0x200) && step_ < 2) step_ = 2;
++        if (!advance_loadout() && submitted_ && joined == full)
++            step_ = 3;
++    }
++
++    std::array<uint32_t, 7> status() {
++        const auto battle = record(kBattle, 0xd9c);
++        if (!battle) return {step_};
++        const auto phase = read<uint32_t>(battle + 0x0c);
++        if (!automatic_) {
++            if (phase == 0x31 && step_ < 2) step_ = 2;
++            if (phase == 0x32 || phase == 0x33) step_ = 3;
++        }
++        if (phase < 0x31 || phase > 0x33) return {step_};
++        const auto limit = read<uint16_t>(battle + 0xcc0);
++        const auto timer = record(AlkjRoundTime::clock_pointer, AlkjRoundTime::task_size);
++        if (timer)
++            round_time_.observe(read<uint32_t>(timer + AlkjRoundTime::callback_offset),
++                read<uint32_t>(timer + AlkjRoundTime::remaining_offset), limit);
++        if (step_ != 3 || phase != 0x33) return {step_};
++        const auto completed = read<uint16_t>(battle + 0xcbc);
++        const auto mask = read<uint16_t>(battle + 0xcbe);
++        const auto rounds = read<uint16_t>(battle + 0xcc2);
++        if ((rounds != 1 && rounds != 3 && rounds != 5) || completed != rounds ||
++            (limit != 3600 && limit != 7200 && limit != 10800) || mask == 0 || mask > 15)
++            return {step_};
++
++        std::array<uint32_t, 7> result{step_, seats_, round_time_.duration(completed, limit)};
++        unsigned found = 0;
++        for (unsigned player = 0; player < 4; ++player) {
++            if (!(mask & (1u << player))) continue;
++            const auto name = battle + 0xd30 + 0x16 * player;
++            const unsigned seat = read<uint8_t>(name + 3) - '1';
++            const auto wins = read<uint16_t>(battle + 0xcac + 2 * player);
++            if ((read<uint32_t>(name) & 0xffffff) != 0x534447 || read<uint16_t>(name + 4) != 'P' ||
++                seat >= seats_ || (found & (1u << seat)) || wins > completed) return {step_};
++            found |= 1u << seat;
++            result[3 + seat] = wins;
++        }
++        return found == (1u << seats_) - 1 ? result : std::array<uint32_t, 7>{step_};
++    }
++
++private:
++    static constexpr uint32_t kBattle = 0x020a65a0, kRadio = 0x02119f70;
++    static constexpr uint32_t kWireless = 0x023138b0, kRule = 0x02314890, kLoadout = 0x02315060;
++    const unsigned seat_, seats_;
++    bool automatic_ = false, rules_pending_ = false, loadout_pending_ = false;
++    bool sealed_ = false, submitted_ = false;
++    unsigned step_ = 0, frame_ = 0, retry_at_ = 0, full_frames_ = 0;
++    std::array<uint8_t, 3> rules_{}, loadout_{};
++    AlkjRoundTime round_time_;
++
++    template<typename T>
++    static T read(uint32_t address) {
++        static_assert(std::is_unsigned_v<T>);
++        uint32_t value = 0;
++        for (unsigned i = 0; i < sizeof(T); ++i)
++            value |= static_cast<uint32_t>(bus_debug_read8(9, address + i)) << (8 * i);
++        return static_cast<T>(value);
++    }
++
++    template<typename T>
++    static void write(uint32_t address, T value) {
++        static_assert(std::is_unsigned_v<T>);
++        const auto previous = g_nds_active;
++        g_nds_active = NDS_ARM9;
++        for (unsigned i = 0; i < sizeof(T); ++i)
++            bus_write_u8_slow(address + i, static_cast<uint8_t>(value >> (8 * i)));
++        g_nds_active = previous;
++    }
++
++    static uint32_t record(uint32_t pointer, unsigned size) {
++        const auto address = read<uint32_t>(pointer);
++        return address > 0x02000000 && address <= 0x02400000 - size ? address : 0;
++    }
++
++    static void apply_options(uint32_t address, const std::array<uint8_t, 3>& options, bool& pending) {
++        for (unsigned i = 0; i < options.size(); ++i) write<uint16_t>(address + 2 * i, options[i]);
++        pending = false;
++    }
++
++    static bool rules_available() {
++        return read<uint32_t>(0x02314a20) == 0x0230b250 && read<uint32_t>(0x02314a34) == 0x0230c438 &&
++            read<uint32_t>(0x02314a48) == 0x0230c42c && read<uint8_t>(0x02314a4c) <= 2;
++    }
++
++    static bool loadout_available() {
++        return read<uint32_t>(0x0231537c) == 0x02235857 && read<uint32_t>(0x02315380) == 0x0223586b &&
++            read<uint32_t>(0x02315384) == 0x02235861 && read<uint32_t>(0x02315390) == 0x35 &&
++            read<uint32_t>(0x02315398) == 0x21 && read<uint16_t>(0x023153d8) == 3 &&
++            read<uint16_t>(0x023153da) == 5 && read<uint16_t>(0x023153dc) == 6;
++    }
++
++    bool advance_loadout() {
++        if (read<uint32_t>(kLoadout + 8) != 0x020f9c48 || !loadout_available()) return false;
++        const auto state = read<uint16_t>(kLoadout + 0x316);
++        if (state == 3 && read<uint32_t>(kLoadout + 0x33c) == 3)
++            write<uint32_t>(kLoadout + 0x33c, 181);
++        if (state == 4 && (loadout_pending_ || step_ == 3)) {
++            apply_loadout();
++            write<uint16_t>(kLoadout + 0x316, 6);
++            write<uint32_t>(kLoadout + 0x33c, 0);
++            submitted_ = true;
++        }
++        return true;
++    }
++
++    void apply_loadout() {
++        apply_options(0x023153ac, loadout_, loadout_pending_);
++        write<uint16_t>(0x023153d4 + 2 * loadout_[0], loadout_[1]);
++    }
++
++    static void request_group(uint32_t group, uint32_t action) {
++        write<uint32_t>(kWireless + 0x58, 4);
++        write<uint32_t>(kWireless + 0x5c, group);
++        write<uint32_t>(kWireless + 0x64, group);
++        write<uint32_t>(kWireless + 0x3a4, action);
++        for (unsigned offset = 0x3a8; offset <= 0x3b4; offset += 4) write<uint32_t>(kWireless + offset, 0);
++    }
++
++    static bool close_group(uint32_t radio, uint32_t flags) {
++        if ((flags & 0xc0000023) || !(flags & 4) || !(flags & 0x50)) return false;
++        const auto queued = read<uint32_t>(radio + 0x3fc);
++        if (queued >= 8) return false;
++        write<uint16_t>(kWireless + 0x34, 1);
++        write<uint32_t>(radio + 0x408, 0);
++        write<uint32_t>(radio + 0x3dc + 4 * queued, 2);
++        write<uint32_t>(radio + 0x3fc, queued + 1);
++        return true;
++    }
++};
+--- /dev/null
++++ b/runner/src/alkj-round-time.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MPL-2.0
++#pragma once
++
++#include <cstdint>
++
++class AlkjRoundTime {
++public:
++    static constexpr uint32_t clock_pointer = 0x0211ac64;
++    static constexpr unsigned task_size = 0x160;
++    static constexpr unsigned callback_offset = 0x150;
++    static constexpr unsigned remaining_offset = 0x15c;
++
++    void observe(uint32_t callback, unsigned remaining, unsigned limit) {
++        if (callback == 0x020fc840 || callback == 0x020fc898 || callback == 0x020fc7e8) {
++            finished_ = false;
++            return;
++        }
++        // Count the round when the original timer switches to its finish callback.
++        if (callback != 0x020fca88 || finished_ || remaining > limit ||
++            (limit != 3600 && limit != 7200 && limit != 10800) || rounds_ == 5) return;
++        finished_ = true;
++        elapsed_ += limit - remaining;
++        ++rounds_;
++    }
++
++    unsigned duration(unsigned completed, unsigned limit) const {
++        return completed >= rounds_ ? elapsed_ + limit * (completed - rounds_) : limit * completed;
++    }
++
++private:
++    unsigned elapsed_ = 0, rounds_ = 0;
++    bool finished_ = false;
++};
+--- a/runner/src/wifi_net.h
++++ b/runner/src/wifi_net.h
+@@ -199,10 +199,10 @@
+     uint64_t frames_sent = 0;        // datagrams handed to sendto (per call)
+     uint64_t frames_received = 0;    // datagrams accepted into a queue
+     uint64_t recv_replies_calls = 0;    // host: MP_RecvReplies invocations
+-    uint64_t recv_replies_timeouts = 0; // host: hit the 25 ms deadline
++    uint64_t recv_replies_timeouts = 0; // host: hit the receive deadline
+     uint64_t recv_replies_wait_us = 0;  // host: total wall-clock inside calls
+     uint64_t recv_host_calls = 0;       // client: blocking MP_RecvHostPacket
+-    uint64_t recv_host_timeouts = 0;    // client: hit the 25 ms deadline
++    uint64_t recv_host_timeouts = 0;    // client: hit the receive deadline
+     uint64_t recv_host_wait_us = 0;     // client: total wall-clock inside calls
+     uint64_t matching_command_old_timestamp = 0;
+     uint64_t room_reply_completions = 0; // host: all configured peers answered
+@@ -218,6 +218,7 @@
+ 
+ // False if no bridge is attached yet. Read-only; never advances execution.
+ bool nds_wifi_local_mp_stats(NdsLocalMpStats* out);
++bool nds_wifi_prepare_boksol_relay();
+ 
+ // ── Process-wide Winsock lifecycle (Windows only) ───────────────────────
+ // MUST be called exactly once, successfully, before ANY Winsock API call
+--- a/runner/src/wifi_net.cpp
++++ b/runner/src/wifi_net.cpp
+@@ -870,7 +870,7 @@
+         const uint32_t peers = instance_count_
+             ? ((1u << instance_count_) - 1u) & ~(1u << instance_) : 0;
+         const auto start = std::chrono::steady_clock::now();
+-        const auto deadline = start + std::chrono::milliseconds(25);
++        const auto deadline = start + ReceiveWindow();
+         stats_recv_replies_calls_.fetch_add(1, std::memory_order_relaxed);
+         for (;;) {
+             DrainSocket();
+@@ -959,6 +959,16 @@
+     }
+ 
+ private:
++    std::chrono::milliseconds ReceiveWindow() const {
++        using std::chrono::milliseconds;
++        if (!relay_port_) return milliseconds(25);
++        static const auto relay_wait = [] {
++            const auto* stream = std::getenv("BOKSOL_DS_STREAM_RELAY");
++            // Reliable relays can exceed the direct wireless receive window.
++            return milliseconds(stream && std::strcmp(stream, "1") == 0 ? 160 : 80);
++        }();
++        return relay_wait;
++    }
+     static constexpr uint32_t kMagic = 0x4946494Eu;
+     static constexpr uint32_t kRoomMagic = 0x3246494Eu;
+     static constexpr uint32_t kMaxInstances = 16;
+@@ -969,7 +979,7 @@
+ 
+     int RecvPacketGeneric(uint8_t* data, uint64_t* timestamp, bool block) {
+         const auto start = std::chrono::steady_clock::now();
+-        const auto deadline = start + std::chrono::milliseconds(25);
++        const auto deadline = start + ReceiveWindow();
+         if (block)
+             stats_recv_host_calls_.fetch_add(1, std::memory_order_relaxed);
+         for (;;) {
+@@ -2213,6 +2223,12 @@
+     return true;
+ }
+ 
++bool nds_wifi_prepare_boksol_relay() {
++    if (!g_bridge || !g_network_config.local_wireless_relay_port) return false;
++    g_bridge->local_mp.Begin();
++    return g_savestate_network_guard.Evaluate().local_mp_listening;
++}
++
+ void nds_wifi3d_detach() {
+     if (!g_bridge) return;
+     g_savestate_network_guard.BeginDetach();

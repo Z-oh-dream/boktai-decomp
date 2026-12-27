@@ -1,0 +1,84 @@
+--- a/runner/CMakeLists.txt
++++ b/runner/CMakeLists.txt
+@@ -1161,6 +1161,8 @@
+             "-w;-include;${CMAKE_CURRENT_SOURCE_DIR}/src/melonds_compute/PlatformCompute.h")
+     endif()
+ endif()
++target_compile_definitions(nds_banks PRIVATE NDS_BOKSOL_SEED_FILTER=1)
++target_compile_definitions(nds_runner PRIVATE NDS_BOKSOL_SEED_FILTER=1)
+ target_link_libraries(nds_runner PRIVATE nds_banks nds_support nds_armv4t slirp)
+ if(NDS_MKDS_PERFORMANCE)
+     if(TARGET nds_performance_banks)
+--- a/recompiler/armv4t/runtime_arm.h
++++ b/recompiler/armv4t/runtime_arm.h
+@@ -214,6 +214,9 @@
+ uint16_t bus_read_u16_slow(uint32_t addr);
+ uint8_t  bus_read_u8_slow (uint32_t addr);
+ void     bus_write_u32_slow(uint32_t addr, uint32_t val);
++#ifdef NDS_BOKSOL_SEED_FILTER
++uint32_t nds_boksol_seed_write(uint32_t value);
++#endif
+ void     bus_write_u16_slow(uint32_t addr, uint16_t val);
+ void     bus_write_u8_slow (uint32_t addr, uint8_t  val);
+ 
+@@ -358,6 +361,9 @@
+         uint32_t off;
+         const NdsBusFastWin* w = nds_busf_classify(addr, &off);
+         if (w && w->data && off + 4u <= w->mask + 1u) {
++#ifdef NDS_BOKSOL_SEED_FILTER
++            if (addr == 0x02059c10u) val = nds_boksol_seed_write(val);
++#endif
+             if (addr + 4u > 0x027E0000u && addr < 0x027E0040u) {
+                 uint32_t old_value;
+                 memcpy(&old_value, w->data + off, 4);
+--- a/runner/src/bus.cpp
++++ b/runner/src/bus.cpp
+@@ -990,7 +990,9 @@
+ namespace {
+ bool boksol_watching_match_seeds = false;
+ bool boksol_seed_rounds = false;
++#ifdef NDS_ARM9_DYNARMIC
+ uint32_t boksol_previous_trace = 0;
++#endif
+ uint32_t boksol_feed_seeds[8]{};
+ uint32_t boksol_match_seeds[9]{};
+ 
+@@ -1013,8 +1015,11 @@
+ void nds_boksol_watch_match_seeds(bool enable) {
+     if (enable == boksol_watching_match_seeds) return;
+     boksol_watching_match_seeds = enable;
++#ifdef NDS_ARM9_DYNARMIC
++    // Keep the reference bus path when JIT stores can bypass the inline filter.
+     if (enable) boksol_previous_trace = g_runtime_deep_trace;
+     runtime_set_deep_trace(enable ? 1u : boksol_previous_trace);
++#endif
+ }
+ 
+ uint32_t nds_boksol_original_round() {
+@@ -1034,11 +1039,9 @@
+     return boksol_match_seeds;
+ }
+ 
+-extern "C" void bus_write_u32_slow(uint32_t addr, uint32_t val) {
+-    NdsEmuBusRegion emu_bus(addr);
++extern "C" uint32_t nds_boksol_seed_write(uint32_t val) {
+     // ALKJ applies the original room record before running the next game update.
+-    if (boksol_watching_match_seeds && addr == 0x02059c10 && g_nds_active == NDS_ARM9 &&
+-        g_cpu.R[15] == 0x020c83f4) {
++    if (boksol_watching_match_seeds && g_nds_active == NDS_ARM9 && g_cpu.R[15] == 0x020c83f4) {
+         const auto clock = original_round_clock();
+         const auto round = boksol_seed_rounds ? nds_boksol_original_round() : 0;
+         if (clock && round < 5 && boksol_match_seeds[0]++ < 2) {
+@@ -1055,6 +1058,12 @@
+             sample[2] = val;
+         }
+     }
++    return val;
++}
++
++extern "C" void bus_write_u32_slow(uint32_t addr, uint32_t val) {
++    NdsEmuBusRegion emu_bus(addr);
++    if (addr == 0x02059c10u) val = nds_boksol_seed_write(val);
+     ring_push(1, 4, addr, val);
+     if (uint8_t* p = resolve(addr, 4)) {
+         if (addr + 4u > 0x027E0000u && addr < 0x027E0040u) {

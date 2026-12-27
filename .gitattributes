@@ -1,1 +1,2 @@
 rom-tools/boksol-golden-trace*.patch -text whitespace=-blank-at-eol,cr-at-eol
+rom-tools/ndsrecomp-*.patch whitespace=-blank-at-eol,cr-at-eol

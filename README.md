@@ -6,7 +6,7 @@
 | --- | --- |
 | 续・我们的太阳（U32J） | [配置、输入脚本与通信线测试](titles/u32j/README.md) |
 | 新・我们的太阳（U33J） | [配置、输入脚本与摩托车对战测试](titles/u33j/README.md) |
-| 我们的太阳 DS（ALKJ） | [代码段生成、无线与客户端测试](titles/alkj/README.md) |
+| 我们的太阳 DS（ALKJ） | [Rust 静态重编译、无线与客户端测试](titles/alkj/README.md) |
 
 ## 工具入口
 

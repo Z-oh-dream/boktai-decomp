@@ -1,0 +1,179 @@
+--- a/runner/src/io.cpp
++++ b/runner/src/io.cpp
+@@ -510,6 +510,27 @@
+     g_sqrt_res = res;
+ }
+
++#ifdef BOKSOL_DS_RUST_CLOCK
++// Rust math event entry
++extern uint64_t g_spi_deadline;
++struct BoksolEvents {
++    uint64_t* deadlines[5];
++    const bool* lazy_math[2];
++};
++static const BoksolEvents boksol_events{
++    {&g_auxspi_deadline, &g_spi_deadline, &g_card_deadline, &g_div_deadline, &g_sqrt_deadline},
++    {&g_div_native_owned, &g_sqrt_native_owned}
++};
++extern "C" uint64_t boksol_ds_system_deadline(const BoksolEvents*);
++extern "C" void boksol_ds_system_run(const BoksolEvents*, uint64_t, uint32_t, void (*)(uint32_t));
++static void boksol_complete_math(uint32_t slot) {
++    if (slot == 3) finish_div();
++    if (slot == 4) finish_sqrt();
++}
++void finish_math_at(uint64_t timestamp, bool native_only = false) {
++    boksol_ds_system_run(&boksol_events, timestamp, native_only ? 2u : 1u, boksol_complete_math);
++}
++#else
+ void finish_math_at(uint64_t timestamp, bool native_only = false) {
+     if ((!native_only || g_div_native_owned) && g_div_deadline <= timestamp) {
+         g_div_deadline = UINT64_MAX;
+@@ -520,6 +541,7 @@
+         finish_sqrt();
+     }
+ }
++#endif
+
+ uint32_t math_reg_read32(uint32_t addr) {
+     switch (addr) {
+@@ -826,6 +848,23 @@
+ uint64_t g_dma_entry_cycle[2] = {};
+ bool g_gxfifo_stall = false;
+
++#ifdef BOKSOL_DS_RUST_CLOCK
++struct BoksolDmaUnit {
++    uint32_t cpu, src, dst, width;
++    int32_t src_inc, dst_inc;
++    uint16_t power7, wifi_wait, exmem9, exmem7, burst_index, burst_start;
++};
++static_assert(sizeof(BoksolDmaUnit) == 36);
++extern "C" uint32_t boksol_ds_dma_unit_cycles(BoksolDmaUnit*);
++uint32_t dma_unit_cycles(int cpu, DmaChannel& d, uint32_t width) {
++    BoksolDmaUnit unit{uint32_t(cpu), d.cur_src, d.cur_dst, width, d.src_inc, d.dst_inc,
++                       g_powercontrol7, g_wifiwaitcnt, g_exmemcnt[0], g_exmemcnt[1],
++                       d.burst_index, uint16_t(d.burst_start)};
++    const uint32_t cycles = boksol_ds_dma_unit_cycles(&unit);
++    d.burst_index = unit.burst_index;
++    return cycles;
++}
++#else
+ enum class DmaRegion : uint8_t {
+     Void, Main, Wram, Io, Palette, Vram, Oam, GbaRom, GbaRam, Wifi
+ };
+@@ -994,6 +1033,7 @@
+     if (dma_same_bank(src.region, dst.region)) return src.n + dst.n + 1u;
+     return first ? src.n + dst.n : src.s + dst.s;
+ }
++#endif
+
+ bool dma_any_running(int cpu) {
+     for (const auto& d : g_dma[cpu]) if (d.running) return true;
+@@ -1812,6 +1852,22 @@
+     return g_auxspi_data;
+ }
+
++#ifdef BOKSOL_DS_RUST_CLOCK
++// Rust IPCSYNC
++extern "C" uint16_t boksol_ds_sync_read(uint16_t, uint16_t);
++extern "C" uint32_t boksol_ds_sync_write(uint16_t*, uint16_t, uint16_t);
++uint16_t ipcsync_read(int cpu) {
++    return boksol_ds_sync_read(g_ipcsync_out[cpu], g_ipcsync_out[cpu ^ 1]);
++}
++
++void ipcsync_write(int cpu, uint16_t val) {
++    ++g_counts.ipcsync_w;
++    brk_check();
++    const int other = cpu ^ 1;
++    const auto bits = boksol_ds_sync_write(&g_ipcsync_out[cpu], g_ipcsync_out[other], val);
++    if (bits) nds_raise_irq(other, bits);
++}
++#else
+ uint16_t ipcsync_read(int cpu) {
+     int other = cpu ^ 1;
+     uint16_t v = g_ipcsync_out[cpu] & 0x4F00u;          // own out-data + ctrl, readable
+@@ -1836,6 +1892,7 @@
+     if ((val & 0x2000u) && (g_ipcsync_out[other] & 0x4000u))
+         nds_raise_irq(other, 0x00010000u);   // IF bit 16 = IPCSYNC
+ }
++#endif
+
+ // Width-mask helpers for sub-word access to a 32-bit register value.
+ uint32_t mask_for(uint32_t width) {
+@@ -2519,6 +2576,12 @@
+     return count;
+ }
+
++#ifdef BOKSOL_DS_RUST_CLOCK
++// Rust system deadlines
++uint64_t nds_next_system_event_time() {
++    return boksol_ds_system_deadline(&boksol_events);
++}
++#else
+ uint64_t nds_next_system_event_time() {
+     // Native math has no IRQ/DMA side effects. Its exact result deadline is
+     // retained, but observation completes it lazily rather than ending a JIT
+@@ -2528,6 +2591,7 @@
+                              std::min(g_div_native_owned?UINT64_MAX:g_div_deadline,
+                                       g_sqrt_native_owned?UINT64_MAX:g_sqrt_deadline)));
+ }
++#endif
+
+ uint64_t nds_next_timer_overflow_time() {
+ #ifdef BOKSOL_DS_RUST_CLOCK
+@@ -2596,6 +2660,48 @@
+ uint64_t nds_debug_spi_deadline() { return g_spi_deadline; }
+ uint64_t nds_debug_card_deadline() { return g_card_deadline; }
+
++#ifdef BOKSOL_DS_RUST_CLOCK
++// Rust system callbacks
++static void boksol_complete_system(uint32_t slot) {
++    if (slot == 0) {
++        g_auxspicnt &= ~0x0080u;
++    } else if (slot == 1) {
++        g_spicnt &= ~0x0080u;
++        if (g_spicnt & 0x4000u) nds_raise_irq(1, 0x00800000u);
++    } else if (slot == 2) {
++        const bool end_event = g_card_end_event;
++        if (end_event) {
++            g_romctrl &= ~0x80000000u;
++            const uint32_t auxspicnt = g_auxspicnt;
++            if (auxspicnt & 0x4000u)
++                nds_raise_irq(g_card_irq_cpu, 0x00080000u);
++            const uint32_t mode = static_cast<uint32_t>(g_card_mode);
++            card_trace_push(NDS_CARD_TRACE_COMPLETE, g_card_irq_cpu,
++                            g_card_command, g_romctrl, auxspicnt, 0,
++                            mode, mode, g_card_data_mode, g_card_data_mode,
++                            false);
++        } else {
++            g_romctrl |= 0x00800000u;
++            const uint32_t mode = static_cast<uint32_t>(g_card_mode);
++            card_trace_push(NDS_CARD_TRACE_DATA_READY, g_card_irq_cpu,
++                            g_card_command, g_romctrl,
++                            g_auxspicnt,
++                            card_response_word(g_card_transfer_pos),
++                            mode, mode, g_card_data_mode, g_card_data_mode,
++                            false);
++            nds_dma_trigger(g_card_irq_cpu,
++                            g_card_irq_cpu == 0 ? 5u : 0x12u);
++        }
++    } else {
++        boksol_complete_math(slot);
++    }
++}
++
++void nds_run_system_events(uint64_t timestamp) {
++    NdsEmuScope emu_region(NDS_EMU_SYSEV);
++    boksol_ds_system_run(&boksol_events, timestamp, 0, boksol_complete_system);
++}
++#else
+ void nds_run_system_events(uint64_t timestamp) {
+     // Region at function entry, not past an early-out: there is none. The five
+     // deadline compares below run unconditionally on every scheduler round, so
+@@ -2643,6 +2749,7 @@
+     }
+     finish_math_at(timestamp);
+ }
++#endif
+
+ void nds_note_insn_retired(int cpu) {
+     // Whole hook for pre-inline-emission banks (via runtime_insn_fp) and the

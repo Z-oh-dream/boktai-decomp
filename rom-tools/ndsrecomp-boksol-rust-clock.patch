@@ -1,0 +1,135 @@
+--- a/runner/CMakeLists.txt
++++ b/runner/CMakeLists.txt
+@@ -2000,3 +2000,13 @@
+     set_property(SOURCE src/runtime_arm.cpp src/tier3.cpp src/boksol_pipe.cpp APPEND PROPERTY COMPILE_DEFINITIONS BOKSOL_DS_AOT=1)
+     target_sources(nds_runner PRIVATE "${BOKSOL_DS_OBJECT}")
+ endif()
++
++set(BOKSOL_DS_CLOCK_OBJECT "" CACHE FILEPATH "Rust DS clock object for the static runner")
++if(BOKSOL_DS_CLOCK_OBJECT)
++    if(NOT BOKSOL_STATIC_ONLY OR NOT BOKSOL_DS_OBJECT OR NOT EXISTS "${BOKSOL_DS_CLOCK_OBJECT}")
++        message(FATAL_ERROR "Rust clock requires a static AOT build and a clock object")
++    endif()
++    target_sources(nds_runner PRIVATE "${BOKSOL_DS_CLOCK_OBJECT}")
++    set_property(SOURCE src/scheduler.cpp src/boksol_pipe.cpp src/wifi_net.cpp
++        APPEND PROPERTY COMPILE_DEFINITIONS BOKSOL_DS_RUST_CLOCK=1)
++endif()
+--- a/runner/src/scheduler.cpp
++++ b/runner/src/scheduler.cpp
+@@ -95,6 +95,20 @@
+ // SPU and LCD even before their IRQs are enabled. They phase the 64-cycle CPU
+ // rendezvous grid, so omitting a deadline can move an IPCSYNC write across the
+ // peer's poll despite each CPU's local instruction timing being exact.
++#ifdef BOKSOL_DS_RUST_CLOCK
++extern "C" uint64_t boksol_ds_next_event(uint64_t, uint64_t, uint64_t, uint64_t);
++extern "C" uint64_t boksol_ds_arm9_target(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t);
++extern "C" uint64_t boksol_ds_rendezvous(uint64_t);
++uint64_t next_scheduled_event_time() {
++    static const uint64_t interval = []() -> uint64_t {
++        const char* v = std::getenv("NDS_SYNTH_EVENT_US");
++        const long us = v ? std::strtol(v, nullptr, 10) : 0;
++        return us > 0 ? static_cast<uint64_t>(us) * 33513982u / 1000000u : 0;
++    }();
++    return boksol_ds_next_event(g_sys_timestamp, nds_next_system_event_time(),
++                                nds_wifi_next_event_time(), interval);
++}
++#else
+ uint64_t next_scheduled_event_time() {
+     constexpr uint64_t kLine = 2130;
+     constexpr uint64_t kHblankStart = 1584;
+@@ -141,6 +155,7 @@
+                              std::min(synth,
+                                       std::min(rtc, std::min(spu, lcd)))));
+ }
++#endif
+
+ bool g_sample_active = false;
+ bool g_round_active = false;
+@@ -511,6 +526,22 @@
+     performance_window_active=quantum>kIterCap;
+     if(performance_window_active)++performance_windows;
+     struct WindowEnd {~WindowEnd(){performance_window_active=false;}} window_end;
++#ifdef BOKSOL_DS_RUST_CLOCK
++    static_assert(kIterCap == 64 && kArm9ClockShift == 1);
++    const uint64_t ev = [] {
++        NdsEmuScope emu_region(NDS_EMU_NEXTEV);
++        return next_scheduled_event_time();
++    }();
++    const bool idle = g_slot[0].started && g_slot[1].started &&
++        !g_slot[0].halted && !g_slot[1].halted &&
++        nds_cpu_halted(0) && !nds_halt_wake_pending(0) &&
++        nds_cpu_halted(1) && !nds_halt_wake_pending(1) &&
++        !nds_dma_cpu_stalled(0) && !nds_dma_cpu_stalled(1);
++    const uint64_t timer = (idle || performance_window_active)
++        ? nds_next_timer_overflow_time() : UINT64_MAX;
++    const uint64_t arm9_target = boksol_ds_arm9_target(g_sys_timestamp, ev, quantum, timer, idle);
++    if (sample) profile_add(g_profile.next_event_ns, phase_start);
++#else
+     uint64_t planned = g_sys_timestamp + quantum;
+     if(performance_window_active)planned=std::min(planned,nds_next_timer_overflow_time());
+     // Five deadline computations, one of them a 64-bit divide pair with a
+@@ -560,6 +591,7 @@
+
+     // ARM9 first, to its target in ARM9 cycles; do NOT clamp its overshoot.
+     const uint64_t arm9_target = planned << kArm9ClockShift;
++#endif
+     if (sample) phase_start = ProfileClock::now();
+     if (g_slot[0].started && !g_slot[0].halted && g_slot[0].cycles < arm9_target) {
+         if (nds_gxfifo_stalled()) {
+@@ -589,7 +621,11 @@
+
+     // Rendezvous = ARM9's ACTUAL (possibly overshot) timestamp, normalized to
+     // system cycles. The ARM7 catches up to THIS, not to `planned`.
++#ifdef BOKSOL_DS_RUST_CLOCK
++    const uint64_t rendezvous = boksol_ds_rendezvous(g_slot[0].cycles);
++#else
+     const uint64_t rendezvous = g_slot[0].cycles >> kArm9ClockShift;
++#endif
+
+     // ARM7 catches up to the rendezvous (run-until->=; it too may overshoot its
+     // final instruction). Bail if it makes no progress (terminally halted or a
+--- a/runner/src/boksol_tape.h
++++ b/runner/src/boksol_tape.h
+@@ -43,8 +43,14 @@
+ inline void start(unsigned seat, unsigned count, unsigned flags, bool forced) {
+     const char* mode = std::getenv("BOKSOL_QA_TAPE");
+     if (!mode) return;
++#ifdef BOKSOL_DS_RUST_CLOCK
++    if (forced) fail("clock requires static execution");
++    replay = !std::strcmp(mode, "check-clock");
++#else
+     replay = !std::strcmp(mode, "replay");
+-    if ((!replay && std::strcmp(mode, "record")) || forced != replay || count != 2 ||
++    if (forced != replay) fail("reference mode");
++#endif
++    if ((!replay && std::strcmp(mode, "record")) || count != 2 ||
+         seat < 1 || seat > count || !(flags & 1u)) fail("mode");
+     char path[64]{};
+     std::snprintf(path, sizeof(path), "qa-seat%u.bkt", seat);
+@@ -68,7 +74,12 @@
+     stream = nullptr;
+     if (error) fail("close");
+     std::fprintf(stderr, "BKT2 %s frames=%u rx=%u tx=%u pcm=%llu\n",
+-        replay ? "verified" : "recorded", frame, received, sent, static_cast<unsigned long long>(samples));
++#ifdef BOKSOL_DS_RUST_CLOCK
++        replay ? "clock-checked" : "recorded",
++#else
++        replay ? "verified" : "recorded",
++#endif
++        frame, received, sent, static_cast<unsigned long long>(samples));
+ }
+ }
+
+--- a/runner/src/boksol_pipe.cpp
++++ b/runner/src/boksol_pipe.cpp
+@@ -130,8 +130,8 @@
+             s.halt_wake_pending[i],s.dma_stalled[i]};
+         check("CPU flags", flags, sizeof(flags));
+         if (totals[i+2] || stats.clean_ram_rejects[i] ||
+-            (replay ? totals[i] != 0 : (stats.entries[i] || stats.instructions[i]))) fail("dispatch");
+-        const uint64_t retired = replay ? stats.instructions[i] : totals[i];
++            (g_nds_force_tier3 ? totals[i] != 0 : (stats.entries[i] || stats.instructions[i]))) fail("dispatch");
++        const uint64_t retired = g_nds_force_tier3 ? stats.instructions[i] : totals[i];
+         if (!retired) fail("inactive CPU");
+         check("instruction count", &retired, sizeof(retired));
+         digest(i ? "screen B" : "screen A", nds_gpu2d_framebuffer(i), 256*192*4);

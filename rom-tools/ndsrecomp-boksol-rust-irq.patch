@@ -1,0 +1,116 @@
+--- a/runner/src/io.cpp
++++ b/runner/src/io.cpp
+@@ -68,10 +68,22 @@
+ uint32_t g_ime[2] = {0, 0};           // 0x208 master enable (bit0)
+ uint32_t g_ie[2]  = {0, 0};           // 0x210 enable mask
+ uint32_t g_if[2]  = {0, 0};           // 0x214 request flags (write-1-to-clear)
++#ifdef BOKSOL_DS_RUST_CLOCK
++struct BoksolIrq { uint32_t master, enabled, flags; };
++extern "C" uint64_t boksol_ds_irq_lines(uint32_t, uint32_t, uint32_t, uint32_t);
++extern "C" uint32_t boksol_ds_irq_write(BoksolIrq*, uint32_t, uint32_t, uint32_t);
++uint32_t g_boksol_wake[2]{};
++#endif
+ inline void irq_recompute(int cpu) {
+     cpu &= 1;
++#ifdef BOKSOL_DS_RUST_CLOCK
++    const auto lines = boksol_ds_irq_lines(cpu, g_ime[cpu], g_ie[cpu], g_if[cpu]);
++    g_nds_irq_pending_cache[cpu] = static_cast<uint32_t>(lines);
++    g_boksol_wake[cpu] = static_cast<uint32_t>(lines >> 32);
++#else
+     g_nds_irq_pending_cache[cpu] =
+         (g_ime[cpu] & 1u) ? (g_ie[cpu] & g_if[cpu]) : 0u;
++#endif
+     // RE-ARM SITE for the per-instruction cycle deadline (beads-yjp.42).
+     // This is the SINGLE funnel for the pending cache -- every IF/IE/IME
+     // write and every nds_raise_irq/nds_clear_irq reaches it -- and the fast
+@@ -2045,6 +2057,9 @@
+         g_ipcsync_out[i] = 0; g_postflg[i] = 0;
+         g_ime[i] = 0; g_ie[i] = 0; g_if[i] = 0; g_haltcnt[i] = 0;
+         g_nds_irq_pending_cache[i] = 0;
++#ifdef BOKSOL_DS_RUST_CLOCK
++        g_boksol_wake[i] = 0;
++#endif
+         runtime_clear_fast_limit();   // re-arm site: machine reset
+         g_cpu_halted[i] = false;
+         g_halt_entry_cycle[i] = 0;
+@@ -2808,6 +2823,22 @@
+ }
+
+ // ── Interrupt controller ────────────────────────────────────────────────
++#ifdef BOKSOL_DS_RUST_CLOCK
++static void boksol_irq_update(int cpu, uint32_t op, uint32_t value) {
++    cpu &= 1;
++    BoksolIrq irq{g_ime[cpu], g_ie[cpu], g_if[cpu]};
++    const auto action = boksol_ds_irq_write(&irq, cpu, op, value);
++    if (!action) return;
++    g_ime[cpu] = irq.master;
++    g_ie[cpu] = irq.enabled;
++    g_if[cpu] = irq.flags;
++    // Publish first: the FIFO check may synchronously raise the bit again.
++    if (action & 2u) nds_gpu3d_check_fifo_irq();
++    irq_recompute(cpu);
++}
++void nds_raise_irq(int cpu, uint32_t bits) { boksol_irq_update(cpu, 0, bits); }
++void nds_clear_irq(int cpu, uint32_t bits) { boksol_irq_update(cpu, 1, bits); }
++#else
+ void nds_raise_irq(int cpu, uint32_t bits) {
+     cpu &= 1;
+     g_if[cpu] |= bits;
+@@ -2819,6 +2850,7 @@
+     g_if[cpu] &= ~bits;
+     irq_recompute(cpu);
+ }
++#endif
+
+ void nds_dump_irq() {
+     for (int c = 0; c < 2; ++c)
+@@ -3244,8 +3276,12 @@
+ }
+
+ uint32_t nds_irq_pending(int cpu) {
++#ifdef BOKSOL_DS_RUST_CLOCK
++    return g_nds_irq_pending_cache[cpu & 1];
++#else
+     cpu &= 1;
+     return (g_ime[cpu] & 1u) ? (g_ie[cpu] & g_if[cpu]) : 0u;
++#endif
+ }
+
+ bool nds_cpu_halted(int cpu) { return g_cpu_halted[cpu & 1]; }
+@@ -3262,11 +3298,15 @@
+ }
+
+ bool nds_halt_wake_pending(int cpu) {
++#ifdef BOKSOL_DS_RUST_CLOCK
++    return g_boksol_wake[cpu & 1] != 0;
++#else
+     cpu &= 1;
+     const bool source = (g_ie[cpu] & g_if[cpu]) != 0;
+     // melonDS NDS::HaltInterrupted: ARM9 additionally gates wake with IME;
+     // ARM7 HALTCNT does not. IRQ vectoring remains gated by nds_irq_pending.
+     return source && (cpu == 1 || (g_ime[cpu] & 1u));
++#endif
+ }
+
+ void nds_cpu_wake(int cpu) { g_cpu_halted[cpu & 1] = false; }
+@@ -3877,6 +3917,12 @@
+             if (width == 1u)
+                 ipcsync_write(cpu, static_cast<uint16_t>(value << 8u));
+             return;
++#ifdef BOKSOL_DS_RUST_CLOCK
++        case 0x04000208: case 0x04000210:
++        case 0x04000214: case 0x04000216:
++            boksol_irq_update(cpu, addr, value);
++            return;
++#else
+         case 0x04000208:
+             g_ime[cpu] = value & 0x1u;
+             irq_recompute(cpu);
+@@ -3902,6 +3948,7 @@
+                 irq_recompute(0);
+             }
+             return;
++#endif
+         case 0x04000204: case 0x04000205: { // EXMEMCNT
+             const uint32_t shift = (addr & 1u) * 8u;
+             const uint32_t wmask = mask_for(width) << shift;
